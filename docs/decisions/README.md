@@ -78,6 +78,7 @@ Consequences section says so.
 | [0013](0013-split-limiter-failure-mode.md) | Split limiter failure mode | Accepted | On shared-store outage: fail-open (local coarse bucket) for rate limits, fail-closed for hard spend caps. |
 | [0014](0014-config-propagation.md) | Edge-cached, last-known-good config propagation | Accepted | Config is served from an in-process snapshot refreshed out of band, with last-known-good under store outage and fail-closed cold start. |
 | [0015](0015-go-for-request-path.md) | Go for the request-path runtime | Accepted | Go is the request-path language; goroutines resolve ADR-0011's open virtual-thread question, and `context` carries deadlines and cancellation. |
+| [0016](0016-two-phase-token-estimation.md) | Two-phase token estimation | Accepted | Estimate twice: a conservative pre-routing gate keeps rejection cheap, an authoritative post-routing reservation uses the target provider's tokenizer. Resolves a 15 ↔ 04/09 contradiction. |
 
 ## Adding a new ADR
 
