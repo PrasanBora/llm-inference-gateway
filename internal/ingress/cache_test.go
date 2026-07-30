@@ -71,6 +71,7 @@ func newCachedHarness(t *testing.T, store cache.Store) *cachedHarness {
 		cch,
 		nil, // limiter disabled: LimiterStage is a pass-through
 		nil, // degradation ladder: none wired in tests
+		nil, // reliability executor: single-attempt path
 		func() bool { return true },
 	)
 
@@ -333,6 +334,7 @@ func TestNoCrossTenantCacheHit(t *testing.T) {
 		cache.New(store, cache.DefaultPolicy()),
 		nil, // limiter disabled: LimiterStage is a pass-through
 		nil, // degradation ladder: none wired in tests
+		nil, // reliability executor: single-attempt path
 		func() bool { return true },
 	)
 	ts := httptest.NewServer(srv.Handler())

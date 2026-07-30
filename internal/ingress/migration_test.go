@@ -66,6 +66,7 @@ func serveWith(t *testing.T, baseURL string, cand config.Candidate) *httptest.Se
 		nil, // cache disabled: a hit would mask which provider answered
 		nil, // limiter disabled: LimiterStage is a pass-through
 		nil, // degradation ladder: none wired in tests
+		nil, // reliability executor: single-attempt path
 		func() bool { return true },
 	)
 	ts := httptest.NewServer(srv.Handler())

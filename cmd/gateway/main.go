@@ -25,6 +25,7 @@ import (
 	"github.com/PrasanBora/llm-inference-gateway/internal/provider/anthropic"
 	"github.com/PrasanBora/llm-inference-gateway/internal/provider/gemini"
 	"github.com/PrasanBora/llm-inference-gateway/internal/provider/openai"
+	"github.com/PrasanBora/llm-inference-gateway/internal/reliability"
 
 	"github.com/redis/go-redis/v9"
 )
@@ -123,11 +124,16 @@ func run() error {
 		return err
 	}
 
+	// The reliability executor owns retry, circuit breaking, and the failover
+	// walk. Adapters classify failures; this layer decides what to do about
+	// them, uniformly across providers (06 §4.3).
+	exec := reliability.NewExecutor(cfg.Reliability, reliability.NewBreaker(cfg.Reliability.Breaker))
+
 	// draining gates readiness during graceful shutdown. A draining instance
 	// must fail readiness so the load balancer stops sending it new work, while
 	// staying live long enough to finish in-flight streams (04 §9, Phase 7).
 	var draining atomic.Bool
-	srv := ingress.NewServer(snap, registry, authn, log, tel, cch, lim, health, func() bool { return !draining.Load() })
+	srv := ingress.NewServer(snap, registry, authn, log, tel, cch, lim, health, exec, func() bool { return !draining.Load() })
 
 	httpServer := &http.Server{
 		Addr:    cfg.Server.Addr,

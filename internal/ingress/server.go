@@ -25,6 +25,7 @@ import (
 	"github.com/PrasanBora/llm-inference-gateway/internal/limiter"
 	"github.com/PrasanBora/llm-inference-gateway/internal/obs"
 	"github.com/PrasanBora/llm-inference-gateway/internal/provider"
+	"github.com/PrasanBora/llm-inference-gateway/internal/reliability"
 
 	"go.opentelemetry.io/otel/trace"
 )
@@ -42,6 +43,7 @@ type Server struct {
 	cache    *cache.Cache
 	limiter  *limiter.Limiter
 	health   *degrade.Health
+	exec     *reliability.Executor
 	pipeline *gateway.Pipeline
 
 	// ready gates /health/ready. Liveness and readiness are distinct: a live
@@ -64,6 +66,7 @@ func NewServer(
 	cch *cache.Cache,
 	lim *limiter.Limiter,
 	health *degrade.Health,
+	exec *reliability.Executor,
 	ready func() bool,
 ) *Server {
 	if tel == nil {
@@ -78,6 +81,7 @@ func NewServer(
 		cache:    cch,
 		limiter:  lim,
 		health:   health,
+		exec:     exec,
 		ready:    ready,
 
 		// Stage order is the pipeline of 04 §2.1. The cache sits between
@@ -93,7 +97,7 @@ func NewServer(
 			gateway.NormalizeStage(),
 			gateway.CacheStage(cch, snap),
 			gateway.RoutingStage(snap, registry),
-			gateway.ProviderStage(registry),
+			gateway.ProviderStage(registry, exec),
 		),
 	}
 }

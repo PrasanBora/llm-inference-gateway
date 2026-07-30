@@ -19,6 +19,7 @@ import (
 	"gopkg.in/yaml.v3"
 
 	"github.com/PrasanBora/llm-inference-gateway/internal/limiter"
+	"github.com/PrasanBora/llm-inference-gateway/internal/reliability"
 )
 
 // Config is a full configuration snapshot.
@@ -36,8 +37,14 @@ type Config struct {
 	// Limiter is the rate-limit and budget policy (09-rate-limiter). An empty
 	// policy means no limits are enforced, which is correct for local
 	// development and wrong for anything multi-tenant.
-	Limiter   limiter.Policy `yaml:"limiter"`
-	Telemetry Telemetry      `yaml:"telemetry"`
+	Limiter limiter.Policy `yaml:"limiter"`
+
+	// Reliability is the retry / circuit-breaker / failover policy
+	// (11-failover, 12-circuit-breaker). Adapters classify failures; this
+	// policy decides what to do about them, uniformly across providers.
+	Reliability reliability.Config `yaml:"reliability"`
+
+	Telemetry Telemetry `yaml:"telemetry"`
 }
 
 // Server holds ingress settings.

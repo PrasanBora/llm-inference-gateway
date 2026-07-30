@@ -100,6 +100,7 @@ func newGateway(t testing.TB) (*httptest.Server, *mockprovider.Server) {
 		nil, // cache disabled: measuring the gateway, not the cache
 		nil, // limiter disabled: LimiterStage is a pass-through
 		nil, // degradation ladder: none wired in tests
+		nil, // reliability executor: single-attempt path
 		func() bool { return true },
 	)
 

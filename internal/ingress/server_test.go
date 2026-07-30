@@ -123,6 +123,7 @@ func newHarness(t *testing.T) *harness {
 		nil, // cache disabled: measuring the gateway, not the cache
 		nil, // limiter disabled: LimiterStage is a pass-through
 		nil, // degradation ladder: none wired in tests
+		nil, // reliability executor: single-attempt path
 		func() bool { return true },
 	)
 
@@ -933,6 +934,7 @@ func TestDrainingFailsReadinessButNotLiveness(t *testing.T) {
 		nil,                          // cache disabled
 		nil,                          // limiter disabled: LimiterStage is a pass-through
 		nil,                          // degradation ladder: none wired in tests
+		nil,                          // reliability executor: single-attempt path
 		func() bool { return false }, // draining
 	)
 	ts := httptest.NewServer(srv.Handler())
@@ -1064,6 +1066,7 @@ func TestOversizedRequestIsRejectedAtTheDoor(t *testing.T) {
 		nil, // cache disabled
 		nil, // limiter disabled: LimiterStage is a pass-through
 		nil, // degradation ladder: none wired in tests
+		nil, // reliability executor: single-attempt path
 		func() bool { return true },
 	)
 	ts := httptest.NewServer(srv.Handler())

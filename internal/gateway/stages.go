@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"time"
 
@@ -12,6 +13,7 @@ import (
 	"github.com/PrasanBora/llm-inference-gateway/internal/config"
 	"github.com/PrasanBora/llm-inference-gateway/internal/limiter"
 	"github.com/PrasanBora/llm-inference-gateway/internal/provider"
+	"github.com/PrasanBora/llm-inference-gateway/internal/reliability"
 )
 
 // NormalizeStage validates the canonical request (04 §2.4).
@@ -346,64 +348,152 @@ func modelVersionFingerprint(cfg *config.Config, logical string) string {
 // every attempt is already recorded on ctx.Attempts, and errors are already
 // classified into the taxonomy the failover decision table keys on. Phase 3
 // adds the loop around this body; nothing here has to change.
-func ProviderStage(reg *provider.Registry) Stage {
+func ProviderStage(reg *provider.Registry, exec *reliability.Executor) Stage {
 	return StageFunc{StageName: StageProvider, Fn: func(ctx context.Context, c *Ctx) error {
 		if len(c.Route) == 0 {
 			return canonical.Newf(canonical.CodeInternal, "routing produced no candidates")
 		}
-		cand := c.Route[0]
 
-		adapter, ok := reg.Adapter(cand.Provider)
-		if !ok {
-			return canonical.Newf(canonical.CodeInternal,
-				"no adapter registered for provider %q", cand.Provider)
+		// adapterFor resolves a candidate to its adapter. A missing adapter is
+		// a configuration fault, not a provider fault — it must not be recorded
+		// as upstream evidence or it would trip the breaker for a target that
+		// was never called.
+		adapterFor := func(cand Candidate) (provider.Adapter, provider.Target, error) {
+			a, ok := reg.Adapter(cand.Provider)
+			if !ok {
+				return nil, provider.Target{}, canonical.Newf(canonical.CodeInternal,
+					"no adapter registered for provider %q", cand.Provider)
+			}
+			return a, provider.Target{
+				Provider: cand.Provider,
+				Model:    cand.Model,
+				Region:   cand.Region,
+			}, nil
 		}
 
-		target := provider.Target{
-			Provider: cand.Provider,
-			Model:    cand.Model,
-			Region:   cand.Region,
+		if exec == nil {
+			return singleAttempt(ctx, c, adapterFor)
 		}
 
-		start := time.Now()
+		candidates := make([]reliability.Candidate, 0, len(c.Route))
+		for _, cand := range c.Route {
+			candidates = append(candidates, reliability.Candidate{
+				Provider: cand.Provider,
+				Model:    cand.Model,
+				Region:   cand.Region,
+				Reason:   cand.Reason,
+			})
+		}
+
+		// The plan's budget resolves against the INBOUND context deadline, which
+		// is how ADR-0012's single absolute deadline reaches every attempt: the
+		// walk can narrow it but never extend it, so retry x failover cannot turn
+		// a 2-second timeout into a 20-second one.
+		plan := exec.NewPlan(ctx, "", candidates)
 
 		if c.Stream {
-			s, err := adapter.Stream(ctx, c.Canonical, target)
+			s, err := exec.Stream(ctx, plan, func(ctx context.Context, t provider.Target) (provider.Stream, error) {
+				a, ok := reg.Adapter(t.Provider)
+				if !ok {
+					return nil, canonical.Newf(canonical.CodeInternal,
+						"no adapter registered for provider %q", t.Provider)
+				}
+				return a.Stream(ctx, c.Canonical, t)
+			})
 			if err != nil {
-				c.RecordAttempt(failedAttempt(cand, start, err))
+				recordAttempts(c, attemptsOf(err))
 				return err
 			}
-			// The attempt is recorded as successful once the stream OPENS.
-			// Whether the generation completes is a separate outcome carried by
-			// the stream's own terminal event (10 §2.5) — conflating the two
-			// would make every cancelled stream look like an upstream failure.
-			c.RecordAttempt(canonical.Attempt{
-				Provider:  cand.Provider,
-				Model:     cand.Model,
-				Region:    cand.Region,
-				Outcome:   "success",
-				LatencyMS: time.Since(start).Milliseconds(),
-			})
+			// reliability.Stream satisfies provider.Stream, so the pump is
+			// unchanged. Failover before the first byte happens inside it; after
+			// a delta is on the wire it terminates cleanly instead (10 §7).
 			c.StreamHandle = s
+			c.ReliabilityStream = s
 			return nil
 		}
 
-		resp, err := adapter.Complete(ctx, c.Canonical, target)
+		res, err := exec.Do(ctx, plan, func(ctx context.Context, t provider.Target) (*canonical.Response, error) {
+			a, ok := reg.Adapter(t.Provider)
+			if !ok {
+				return nil, canonical.Newf(canonical.CodeInternal,
+					"no adapter registered for provider %q", t.Provider)
+			}
+			return a.Complete(ctx, c.Canonical, t)
+		})
+
+		// The attempt history is recorded whether the walk succeeded or not —
+		// 11 §10 requires the full account of everything tried, and a failed
+		// walk is exactly when a caller needs it.
+		recordAttempts(c, res.Attempts)
+		if err != nil {
+			return err
+		}
+		c.Response = res.Response
+		return nil
+	}}
+}
+
+func recordAttempts(c *Ctx, attempts []canonical.Attempt) {
+	for _, a := range attempts {
+		c.RecordAttempt(a)
+	}
+}
+
+// attemptsOf recovers the attempt history from a failed walk.
+func attemptsOf(err error) []canonical.Attempt {
+	var withAttempts interface{ AttemptHistory() []canonical.Attempt }
+	if errors.As(err, &withAttempts) {
+		return withAttempts.AttemptHistory()
+	}
+	return nil
+}
+
+// singleAttempt is the no-reliability-layer path: exactly one try against the
+// first candidate. It keeps the gateway runnable with the executor disabled,
+// which is what makes the reliability layer removable rather than load-bearing
+// for basic operation.
+func singleAttempt(
+	ctx context.Context,
+	c *Ctx,
+	adapterFor func(Candidate) (provider.Adapter, provider.Target, error),
+) error {
+	cand := c.Route[0]
+	adapter, target, err := adapterFor(cand)
+	if err != nil {
+		return err
+	}
+
+	start := time.Now()
+
+	if c.Stream {
+		s, err := adapter.Stream(ctx, c.Canonical, target)
 		if err != nil {
 			c.RecordAttempt(failedAttempt(cand, start, err))
 			return err
 		}
-
+		// The attempt is recorded as successful once the stream OPENS. Whether
+		// the generation completes is a separate outcome carried by the stream's
+		// own terminal event (10 §2.5) — conflating the two would make every
+		// cancelled stream look like an upstream failure.
 		c.RecordAttempt(canonical.Attempt{
-			Provider:  cand.Provider,
-			Model:     cand.Model,
-			Region:    cand.Region,
-			Outcome:   "success",
-			LatencyMS: time.Since(start).Milliseconds(),
+			Provider: cand.Provider, Model: cand.Model, Region: cand.Region,
+			Outcome: "success", LatencyMS: time.Since(start).Milliseconds(),
 		})
-		c.Response = resp
+		c.StreamHandle = s
 		return nil
-	}}
+	}
+
+	resp, err := adapter.Complete(ctx, c.Canonical, target)
+	if err != nil {
+		c.RecordAttempt(failedAttempt(cand, start, err))
+		return err
+	}
+	c.RecordAttempt(canonical.Attempt{
+		Provider: cand.Provider, Model: cand.Model, Region: cand.Region,
+		Outcome: "success", LatencyMS: time.Since(start).Milliseconds(),
+	})
+	c.Response = resp
+	return nil
 }
 
 func failedAttempt(cand Candidate, start time.Time, err error) canonical.Attempt {

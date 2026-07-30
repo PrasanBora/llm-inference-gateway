@@ -66,6 +66,12 @@ type Ctx struct {
 	// vendor served it.
 	Response *canonical.Response
 
+	// ReliabilityStream, when set, is the same object as StreamHandle typed so
+	// egress can report the stream's terminal outcome back as provider health.
+	// A stream's success is only known when it ends, so the breaker cannot be
+	// updated at open time without counting every cancelled stream as a fault.
+	ReliabilityStream any
+
 	// StreamHandle is the live upstream stream for a streaming request. Exactly
 	// one of Response and StreamHandle is set on success. Egress owns closing
 	// it — the stage that opened it must not, because the pump outlives the
