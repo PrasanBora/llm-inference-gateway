@@ -330,11 +330,30 @@ Deliberately, the stack favors **boring, proven, operable infrastructure** over 
 
 ## 12. Repository Structure
 
-During the design phase, the repository is documentation-first. Implementation directories will be added as the corresponding phases begin — and not before, so that structure follows design rather than anticipating it.
+The repository was documentation-first through Phase 0. Implementation directories are added as the corresponding phases begin — and not before, so that structure follows design rather than anticipating it. The tree below reflects Phase 1 (core data plane); later phases add to it.
 
 ```
 llm-inference-gateway/
 ├── README.md                       # This document — product vision and entry point
+├── TODO.md                         # Execution backlog, phase by phase
+├── Makefile                        # build · test · lint · run · up
+├── cmd/
+│   ├── gateway/                    # The service entry point
+│   └── mockprovider/               # Standalone mock upstream for offline dev
+├── internal/
+│   ├── canonical/                  # The vendor-free spine: request, response,
+│   │                               #   error taxonomy, stream events, capabilities
+│   ├── gateway/                    # Request context + the uniform stage envelope
+│   ├── ingress/                    # HTTP termination, routing table, SSE pump
+│   ├── provider/                   # Adapter seam and capability registry
+│   │   └── anthropic/              # The only code that knows this vendor exists
+│   ├── auth/                       # Credential → principal resolution
+│   ├── config/                     # Schema + versioned snapshot loader
+│   └── obs/                        # Structured logging, request ids, redaction
+├── test/
+│   └── mockprovider/               # Wire-format, latency, and failure-mode emulation
+├── config/gateway.yaml             # Local configuration (credentials by reference only)
+├── deploy/                         # Dockerfile, docker-compose, OTel collector config
 └── docs/
     ├── 01-problem-statement.md      # The engineering pain, in depth
     ├── 02-product-requirements.md   # Functional and non-functional requirements
@@ -356,6 +375,36 @@ llm-inference-gateway/
 ```
 
 Each `docs/` file is a standalone design document. Each ADR in `decisions/` records a single decision: the context, the options considered, the choice, and the consequences accepted. The ADR log is the project's memory — it is how a future engineer understands *why* something is the way it is without re-running the argument.
+
+### Running it locally
+
+The gateway runs fully offline against a mock provider, so no vendor credential is needed to see it work end to end.
+
+```bash
+make build                    # build the gateway and the mock provider
+make run-mock &               # deterministic upstream on :9090
+make run                      # gateway on :8080
+
+# Point config/gateway.yaml's anthropic provider at base_url: http://localhost:9090
+```
+
+A non-streaming completion:
+
+```bash
+curl -s localhost:8080/v1/chat/completions \
+  -H 'Authorization: Bearer glw_local_dev_key' \
+  -d '{"model":"chat-default","messages":[{"role":"user","content":"Hello"}]}'
+```
+
+The same request as a stream — note it is a *response-mode flag*, not a different endpoint:
+
+```bash
+curl -N localhost:8080/v1/chat/completions \
+  -H 'Authorization: Bearer glw_local_dev_key' \
+  -d '{"model":"chat-default","messages":[{"role":"user","content":"Hello"}],"stream":true}'
+```
+
+`make test` runs the suite under the race detector; `make up` brings up the full dev environment (mock provider, Redis, vector store, OTel collector) via docker-compose. To run against a real provider, set `ANTHROPIC_API_KEY` and remove the `base_url` override.
 
 ---
 
