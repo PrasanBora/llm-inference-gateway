@@ -479,8 +479,16 @@ func TranslateResponse(msg *sdk.Message, req *canonical.Request, target provider
 		logical = target.Model
 	}
 
+	// ID is deliberately LEFT EMPTY. 05 §6.1 defines it as the gateway-issued
+	// response id and ingress stamps the request id over whatever an adapter
+	// writes, so a provider id here is dead weight that only looks authoritative.
+	//
+	// The provider's own message id is genuinely useful — it is what a support
+	// ticket with the vendor is keyed on — but the canonical response has nowhere
+	// to record it: 05 §6.4's gateway block has no field for an upstream id.
+	// Rather than smuggle it into a field the contract assigns to the gateway, it
+	// is dropped and the gap is recorded.
 	return &canonical.Response{
-		ID:      msg.ID,
 		Object:  "chat.completion",
 		Created: time.Now().Unix(),
 		Model:   logical,
