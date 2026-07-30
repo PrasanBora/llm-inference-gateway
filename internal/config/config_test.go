@@ -1,0 +1,190 @@
+package config
+
+import (
+	"os"
+	"path/filepath"
+	"testing"
+)
+
+func TestValidateCatchesDanglingReferences(t *testing.T) {
+	tests := []struct {
+		name string
+		cfg  Config
+		want string
+	}{
+		{
+			name: "no models",
+			cfg:  Config{Providers: map[string]Provider{"p": {Type: "anthropic"}}},
+			want: "at least one logical model",
+		},
+		{
+			name: "model with no candidates",
+			cfg: Config{
+				Providers: map[string]Provider{"p": {Type: "anthropic"}},
+				Models:    map[string]Model{"m": {}},
+			},
+			want: "no candidates",
+		},
+		{
+			// The whole point of validating at startup: a logical model pointing
+			// at an unconfigured provider is a policy error an operator can fix
+			// now, and a no_viable_route at 3am is one they cannot.
+			name: "candidate references an unconfigured provider",
+			cfg: Config{
+				Providers: map[string]Provider{"configured": {Type: "anthropic"}},
+				Models: map[string]Model{"m": {
+					Candidates: []Candidate{{Provider: "ghost", Model: "x"}},
+				}},
+			},
+			want: "unconfigured provider",
+		},
+		{
+			name: "candidate missing model",
+			cfg: Config{
+				Providers: map[string]Provider{"p": {Type: "anthropic"}},
+				Models: map[string]Model{"m": {
+					Candidates: []Candidate{{Provider: "p"}},
+				}},
+			},
+			want: "must set provider and model",
+		},
+		{
+			name: "provider missing type",
+			cfg: Config{
+				Providers: map[string]Provider{"p": {}},
+				Models: map[string]Model{"m": {
+					Candidates: []Candidate{{Provider: "p", Model: "x"}},
+				}},
+			},
+			want: "must set type",
+		},
+		{
+			name: "key missing attribution dimensions",
+			cfg: Config{
+				Providers: map[string]Provider{"p": {Type: "anthropic"}},
+				Models: map[string]Model{"m": {
+					Candidates: []Candidate{{Provider: "p", Model: "x"}},
+				}},
+				Auth: Auth{Keys: []Key{{KeyHash: "abc", Team: "t"}}},
+			},
+			want: "team, product, and environment",
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			err := tc.cfg.Validate()
+			if err == nil {
+				t.Fatalf("expected an error mentioning %q", tc.want)
+			}
+			if !contains(err.Error(), tc.want) {
+				t.Errorf("error = %q, want it to mention %q", err, tc.want)
+			}
+		})
+	}
+}
+
+func contains(haystack, needle string) bool {
+	for i := 0; i+len(needle) <= len(haystack); i++ {
+		if haystack[i:i+len(needle)] == needle {
+			return true
+		}
+	}
+	return false
+}
+
+func TestLoadLayersOverDefaults(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "gateway.yaml")
+
+	body := `
+version: 42
+server:
+  addr: ":9999"
+providers:
+  anthropic:
+    type: anthropic
+    api_key_env: TEST_KEY_VAR
+models:
+  chat-default:
+    candidates:
+      - provider: anthropic
+        model: claude-sonnet-5
+`
+	if err := os.WriteFile(path, []byte(body), 0o600); err != nil {
+		t.Fatalf("write: %v", err)
+	}
+
+	cfg, err := Load(path)
+	if err != nil {
+		t.Fatalf("load: %v", err)
+	}
+
+	if cfg.Version != 42 || cfg.Server.Addr != ":9999" {
+		t.Errorf("explicit values not applied: %+v", cfg.Server)
+	}
+	// Unset fields must fall back to the defaults rather than to zero values —
+	// a zero MaxRequestBytes would reject every request.
+	if cfg.Server.MaxRequestBytes != Defaults().Server.MaxRequestBytes {
+		t.Errorf("max_request_bytes = %d, want the default",
+			cfg.Server.MaxRequestBytes)
+	}
+	if cfg.Server.StreamTimeouts.InterTokenIdle == 0 {
+		t.Error("stream timeouts fell back to zero instead of the defaults")
+	}
+	// Prompt logging must default to off (13 §6, 14 §7).
+	if cfg.Telemetry.LogPrompts {
+		t.Error("log_prompts defaulted to true; it must be opt-in")
+	}
+}
+
+// Credentials are referenced indirectly and resolved from the environment
+// (ADR-0009). The config file never holds the key itself.
+func TestResolveAPIKeyReadsFromEnvironment(t *testing.T) {
+	t.Setenv("GATEWAY_TEST_PROVIDER_KEY", "  secret-value  ")
+
+	p := Provider{APIKeyEnv: "GATEWAY_TEST_PROVIDER_KEY"}
+	if got := p.ResolveAPIKey(); got != "secret-value" {
+		t.Errorf("ResolveAPIKey() = %q, want the trimmed env value", got)
+	}
+
+	if got := (Provider{}).ResolveAPIKey(); got != "" {
+		t.Errorf("a provider with no api_key_env returned %q", got)
+	}
+}
+
+// Stages read the snapshot with no locking; a swap must be atomic so no request
+// observes a half-applied configuration (04 §6).
+func TestSnapshotSwapIsAtomic(t *testing.T) {
+	first := Defaults()
+	first.Version = 1
+	snap := NewSnapshot(first)
+
+	if snap.Load().Version != 1 {
+		t.Fatalf("version = %d, want 1", snap.Load().Version)
+	}
+
+	second := Defaults()
+	second.Version = 2
+	snap.Store(second)
+
+	if got := snap.Load().Version; got != 2 {
+		t.Errorf("version after swap = %d, want 2", got)
+	}
+}
+
+func TestLoadRejectsAnInvalidFile(t *testing.T) {
+	dir := t.TempDir()
+
+	bad := filepath.Join(dir, "bad.yaml")
+	if err := os.WriteFile(bad, []byte("::not yaml::"), 0o600); err != nil {
+		t.Fatalf("write: %v", err)
+	}
+	if _, err := Load(bad); err == nil {
+		t.Error("expected an error for malformed YAML")
+	}
+
+	if _, err := Load(filepath.Join(dir, "missing.yaml")); err == nil {
+		t.Error("expected an error for a missing file")
+	}
+}

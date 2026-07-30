@@ -1,0 +1,198 @@
+package canonical
+
+import "encoding/json"
+
+// FinishReason is the normalized stop reason (05 §6.2).
+//
+// This is a deliberately CLOSED enumeration: callers branch on it exhaustively,
+// so adding a value is a breaking change (05 §9.2). Every provider's stop
+// vocabulary maps into exactly these five, which is what lets a caller detect
+// truncation without knowing who answered.
+type FinishReason string
+
+const (
+	FinishStop          FinishReason = "stop"
+	FinishLength        FinishReason = "length"
+	FinishToolCalls     FinishReason = "tool_calls"
+	FinishContentFilter FinishReason = "content_filter"
+	FinishError         FinishReason = "error"
+)
+
+// Response is the canonical non-streaming chat-completion response (05 §6).
+type Response struct {
+	ID      string `json:"id"`
+	Object  string `json:"object"` // always "chat.completion"
+	Created int64  `json:"created"`
+
+	// Model echoes the LOGICAL model requested, not the concrete backing model.
+	// The caller asked for "chat-default" and that is what returns; the concrete
+	// model appears in Gateway.ServedBy (05 §6.1).
+	Model string `json:"model"`
+
+	Choices []Choice    `json:"choices"`
+	Usage   Usage       `json:"usage"`
+	Gateway GatewayMeta `json:"gateway"`
+}
+
+// Choice is one generated completion.
+type Choice struct {
+	Index        int             `json:"index"`
+	Message      ResponseMessage `json:"message"`
+	FinishReason FinishReason    `json:"finish_reason"`
+}
+
+// ResponseMessage is the assistant turn. Content is nil when the model chose to
+// call a tool instead of speaking, which is why it is a pointer.
+type ResponseMessage struct {
+	Role      Role       `json:"role"`
+	Content   *string    `json:"content"`
+	ToolCalls []ToolCall `json:"tool_calls,omitempty"`
+}
+
+// ToolCall is a model-proposed tool invocation (05 §6.2).
+type ToolCall struct {
+	ID       string           `json:"id"`
+	Type     string           `json:"type"` // "function"
+	Function ToolCallFunction `json:"function"`
+}
+
+// ToolCallFunction carries the call name and its arguments. Arguments is a JSON
+// *string* (the model's proposed call), not a parsed object — it is correlated
+// back on the next turn by a tool message carrying the matching ToolCallID.
+type ToolCallFunction struct {
+	Name      string `json:"name"`
+	Arguments string `json:"arguments"`
+}
+
+// Usage carries token counts and estimated cost (05 §6.3).
+//
+// Cost is surfaced in the response, not only in backend telemetry, because a
+// caller often needs it at request time — to enforce a per-tenant budget, or to
+// decide whether to make a follow-up call.
+type Usage struct {
+	PromptTokens     int   `json:"prompt_tokens"`
+	CompletionTokens int   `json:"completion_tokens"`
+	TotalTokens      int   `json:"total_tokens"`
+	CachedTokens     int   `json:"cached_tokens"`
+	EstimatedCost    *Cost `json:"estimated_cost,omitempty"`
+}
+
+// Cost is marked as an estimate on purpose: pricing snapshots and provider
+// rounding mean the gateway's figure is authoritative-enough for attribution
+// but is not the vendor invoice (05 §6.3).
+type Cost struct {
+	Currency   string `json:"currency"`
+	Amount     string `json:"amount"`
+	IsEstimate bool   `json:"is_estimate"`
+}
+
+// GatewayMeta exposes what the gateway did (05 §6.4).
+//
+// This block is for OBSERVATION, NOT FOR LOGIC (05 §6.5). A caller may log it,
+// chart it, alert on it, and cite RequestID in a support ticket. A caller must
+// not branch application logic on ServedBy.Provider — that re-couples them to a
+// provider through the back door, and nothing in the contract's stability
+// guarantees covers such a dependency.
+type GatewayMeta struct {
+	RequestID string           `json:"request_id"`
+	ServedBy  *ServedBy        `json:"served_by,omitempty"`
+	Cache     CacheOutcome     `json:"cache"`
+	Attempts  []Attempt        `json:"attempts,omitempty"`
+	Failover  *FailoverInfo    `json:"failover,omitempty"`
+	Routing   *RoutingInfo     `json:"routing,omitempty"`
+	LatencyMS LatencyBreakdown `json:"latency_ms"`
+
+	// Degradations records every fail-open / last-known-good / best-effort path
+	// taken while serving this request (04 §3, §9). Surfacing it turns the
+	// degradation ladder from a design concept into a per-request observable.
+	Degradations []Degradation `json:"degradations,omitempty"`
+}
+
+// ServedBy names the concrete backing that produced the result.
+type ServedBy struct {
+	Provider string `json:"provider"`
+	Model    string `json:"model"`
+	Region   string `json:"region,omitempty"`
+}
+
+// CacheOutcome reports the cache stage's decision (07-cache-design).
+type CacheOutcome struct {
+	Outcome    string   `json:"outcome"`              // hit | miss | bypass
+	Type       *string  `json:"type"`                 // exact | semantic | null
+	Similarity *float64 `json:"similarity,omitempty"` // present on a semantic hit
+	AgeSeconds *int     `json:"age_seconds,omitempty"`
+}
+
+// Attempt is one upstream try. Length > 1 means failover occurred (11-failover §10).
+type Attempt struct {
+	Provider   string `json:"provider"`
+	Model      string `json:"model"`
+	Outcome    string `json:"outcome"` // success | failed
+	ErrorClass string `json:"error_class,omitempty"`
+	LatencyMS  int64  `json:"latency_ms"`
+	Retry      int    `json:"retry,omitempty"`
+}
+
+// FailoverInfo is present when Attempts shows a switch.
+type FailoverInfo struct {
+	Occurred bool   `json:"occurred"`
+	Reason   string `json:"reason,omitempty"`
+	From     string `json:"from,omitempty"`
+	To       string `json:"to,omitempty"`
+}
+
+// RoutingInfo records how the logical target resolved (08-routing-engine §10).
+type RoutingInfo struct {
+	Target      string `json:"target"`
+	Decision    string `json:"decision"`
+	SeedHonored *bool  `json:"seed_honored,omitempty"`
+}
+
+// LatencyBreakdown makes the gateway's own overhead visible on purpose: the
+// added-latency budget is only enforceable if it is measured (05 §6.4).
+// Gateway overhead is Total − Upstream.
+type LatencyBreakdown struct {
+	Total       int64 `json:"total"`
+	Upstream    int64 `json:"upstream"`
+	CacheLookup int64 `json:"cache_lookup,omitempty"`
+	Queueing    int64 `json:"queueing,omitempty"`
+}
+
+// Degradation is one recorded fallback path (04 §9).
+type Degradation struct {
+	Stage  string `json:"stage"`
+	Kind   string `json:"kind"`
+	Reason string `json:"reason,omitempty"`
+}
+
+// ModelsResponse is the body of GET /v1/models (05 §4.3).
+type ModelsResponse struct {
+	Object string      `json:"object"`
+	Data   []ModelInfo `json:"data"`
+}
+
+// ModelInfo describes one logical model the caller may target. It advertises
+// capabilities so a caller can discover what is available without trial and
+// error, and carries deprecation signals in band (05 §9.3).
+type ModelInfo struct {
+	ID           string       `json:"id"`
+	Object       string       `json:"object"`
+	Capabilities []Capability `json:"capabilities"`
+	MaxContext   int          `json:"max_context,omitempty"`
+	MaxOutput    int          `json:"max_output_tokens,omitempty"`
+	Status       string       `json:"status,omitempty"`      // active | deprecated
+	SunsetDate   string       `json:"sunset_date,omitempty"` // RFC 3339 date
+	Description  string       `json:"description,omitempty"`
+}
+
+// HealthResponse is the body of /health and /health/ready (05 §4.4).
+type HealthResponse struct {
+	Status       string            `json:"status"` // ok | degraded | unavailable
+	Version      string            `json:"version,omitempty"`
+	Checks       map[string]string `json:"checks,omitempty"`
+	Degradations []Degradation     `json:"degradations,omitempty"`
+}
+
+// RawJSON is a helper for embedding pre-serialized provider payloads in debug
+// fields without re-encoding them.
+type RawJSON = json.RawMessage

@@ -1,0 +1,235 @@
+// Package config defines the gateway's configuration schema and a versioned
+// loader.
+//
+// Per ADR-0014 and 04-system-design §6, stages read from an in-process SNAPSHOT
+// and never call a config store on the request path. This package provides the
+// snapshot type and an atomic swap; the out-of-band refresh loop and
+// last-known-good behavior land in Phase 7 (hot reload), but the shape is fixed
+// now so stages are written against a snapshot from the start rather than
+// retrofitted later.
+package config
+
+import (
+	"fmt"
+	"os"
+	"strings"
+	"sync/atomic"
+	"time"
+
+	"gopkg.in/yaml.v3"
+)
+
+// Config is a full configuration snapshot.
+type Config struct {
+	// Version is a monotonic snapshot version stamped onto every telemetry
+	// record, so "was this decided under stale policy?" is answerable (04 §6).
+	Version int64 `yaml:"version"`
+
+	Server    Server              `yaml:"server"`
+	Providers map[string]Provider `yaml:"providers"`
+	Models    map[string]Model    `yaml:"models"`
+	Auth      Auth                `yaml:"auth"`
+	Telemetry Telemetry           `yaml:"telemetry"`
+}
+
+// Server holds ingress settings.
+type Server struct {
+	Addr string `yaml:"addr"`
+
+	// MaxRequestBytes bounds the inbound body. Oversized requests are rejected
+	// at the door and never consume downstream budget (04 §2.2).
+	MaxRequestBytes int64 `yaml:"max_request_bytes"`
+
+	// RequestTimeout is the default absolute deadline for a unary request
+	// (ADR-0012). It bounds the WHOLE request including every attempt, not
+	// each hop.
+	RequestTimeout time.Duration `yaml:"request_timeout"`
+
+	// StreamTimeouts bound a streaming request (10 §9).
+	StreamTimeouts StreamTimeouts `yaml:"stream_timeouts"`
+
+	ShutdownGrace time.Duration `yaml:"shutdown_grace"`
+}
+
+// StreamTimeouts are the three distinct stream deadlines (10 §9). They are
+// separate because they detect different failures: a provider that never
+// starts, a provider that stalls mid-generation, and a generation that runs
+// unboundedly long.
+type StreamTimeouts struct {
+	TimeToFirstToken time.Duration `yaml:"time_to_first_token"`
+	InterTokenIdle   time.Duration `yaml:"inter_token_idle"`
+	TotalDuration    time.Duration `yaml:"total_duration"`
+}
+
+// Provider is one configured upstream.
+type Provider struct {
+	// Type selects the adapter implementation.
+	Type string `yaml:"type"`
+
+	// BaseURL overrides the provider endpoint — used to point at the mock
+	// provider server in local development and tests.
+	BaseURL string `yaml:"base_url"`
+
+	// APIKeyEnv names the environment variable holding the credential.
+	//
+	// The key itself is NEVER in config (ADR-0009, 14 §6): config is
+	// version-controlled and widely readable, and a credential in it is a
+	// credential leaked. Only the indirection lives here.
+	APIKeyEnv string `yaml:"api_key_env"`
+}
+
+// Model maps a LOGICAL model id to an ordered candidate list (ADR-0008).
+//
+// This indirection is what makes provider migration a config change with zero
+// caller-code change: the caller asks for "chat-default" forever, and which
+// concrete model answers is data.
+type Model struct {
+	Description string      `yaml:"description"`
+	Candidates  []Candidate `yaml:"candidates"`
+	Status      string      `yaml:"status"`
+	SunsetDate  string      `yaml:"sunset_date"`
+}
+
+// Candidate is one concrete target in a logical model's failover order.
+type Candidate struct {
+	Provider string `yaml:"provider"`
+	Model    string `yaml:"model"`
+	Region   string `yaml:"region"`
+}
+
+// Auth configures credential resolution.
+type Auth struct {
+	// Keys is the static key list used for local development. Production
+	// resolves keys from the control plane instead (14 §6).
+	Keys []Key `yaml:"keys"`
+}
+
+// Key is one static credential record. KeyHash is the hex SHA-256 of the key;
+// the plaintext is never stored.
+type Key struct {
+	KeyID       string   `yaml:"key_id"`
+	KeyHash     string   `yaml:"key_hash"`
+	Team        string   `yaml:"team"`
+	Product     string   `yaml:"product"`
+	Environment string   `yaml:"environment"`
+	Scopes      []string `yaml:"scopes"`
+	PolicyRef   string   `yaml:"policy_ref"`
+}
+
+// Telemetry configures observability output.
+type Telemetry struct {
+	// LogLevel is one of debug, info, warn, error.
+	LogLevel string `yaml:"log_level"`
+
+	// LogPrompts gates prompt/completion logging. It defaults to FALSE and
+	// must stay that way: prompt content is the most sensitive data the
+	// gateway touches, and logging it is opt-in and governed (13 §6, 14 §7).
+	LogPrompts bool `yaml:"log_prompts"`
+}
+
+// Defaults returns a configuration with every field set to a safe value.
+func Defaults() Config {
+	return Config{
+		Version: 1,
+		Server: Server{
+			Addr:            ":8080",
+			MaxRequestBytes: 4 << 20, // 4 MiB
+			RequestTimeout:  60 * time.Second,
+			StreamTimeouts: StreamTimeouts{
+				TimeToFirstToken: 30 * time.Second,
+				InterTokenIdle:   30 * time.Second,
+				TotalDuration:    10 * time.Minute,
+			},
+			ShutdownGrace: 30 * time.Second,
+		},
+		Providers: map[string]Provider{},
+		Models:    map[string]Model{},
+		Telemetry: Telemetry{LogLevel: "info", LogPrompts: false},
+	}
+}
+
+// Load reads and validates a configuration file, layering it over Defaults.
+func Load(path string) (Config, error) {
+	cfg := Defaults()
+
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		return Config{}, fmt.Errorf("read config %s: %w", path, err)
+	}
+	if err := yaml.Unmarshal(raw, &cfg); err != nil {
+		return Config{}, fmt.Errorf("parse config %s: %w", path, err)
+	}
+	if err := cfg.Validate(); err != nil {
+		return Config{}, fmt.Errorf("invalid config %s: %w", path, err)
+	}
+	return cfg, nil
+}
+
+// Validate checks internal consistency.
+//
+// It fails on a dangling reference rather than at request time, because a
+// logical model pointing at an unconfigured provider is a policy error the
+// operator can fix now, and a no_viable_route error at 3am is one they cannot.
+func (c Config) Validate() error {
+	if len(c.Models) == 0 {
+		return fmt.Errorf("at least one logical model must be configured")
+	}
+	for name, m := range c.Models {
+		if len(m.Candidates) == 0 {
+			return fmt.Errorf("logical model %q has no candidates", name)
+		}
+		for i, cand := range m.Candidates {
+			if cand.Provider == "" || cand.Model == "" {
+				return fmt.Errorf("logical model %q candidate %d must set provider and model", name, i)
+			}
+			if _, ok := c.Providers[cand.Provider]; !ok {
+				return fmt.Errorf("logical model %q candidate %d references unconfigured provider %q",
+					name, i, cand.Provider)
+			}
+		}
+	}
+	for name, p := range c.Providers {
+		if p.Type == "" {
+			return fmt.Errorf("provider %q must set type", name)
+		}
+	}
+	for i, k := range c.Auth.Keys {
+		if k.KeyHash == "" {
+			return fmt.Errorf("auth key %d must set key_hash", i)
+		}
+		if k.Team == "" || k.Product == "" || k.Environment == "" {
+			return fmt.Errorf("auth key %d must set team, product, and environment", i)
+		}
+	}
+	return nil
+}
+
+// ResolveAPIKey reads a provider credential from the environment.
+func (p Provider) ResolveAPIKey() string {
+	if p.APIKeyEnv == "" {
+		return ""
+	}
+	return strings.TrimSpace(os.Getenv(p.APIKeyEnv))
+}
+
+// Snapshot holds the active configuration behind an atomic pointer.
+//
+// Stages read via Load() with no locking, which keeps config access off the
+// latency budget; a refresh swaps the whole pointer atomically so no request
+// ever observes a half-applied configuration (04 §6).
+type Snapshot struct {
+	v atomic.Pointer[Config]
+}
+
+// NewSnapshot seeds a snapshot.
+func NewSnapshot(c Config) *Snapshot {
+	s := &Snapshot{}
+	s.v.Store(&c)
+	return s
+}
+
+// Load returns the active configuration.
+func (s *Snapshot) Load() *Config { return s.v.Load() }
+
+// Store atomically swaps in a new configuration.
+func (s *Snapshot) Store(c Config) { s.v.Store(&c) }

@@ -1,0 +1,262 @@
+// Package gateway holds the request pipeline: the per-request context object
+// and the stage envelope that wraps every stage.
+package gateway
+
+import (
+	"sync"
+	"time"
+
+	"github.com/PrasanBora/llm-inference-gateway/internal/auth"
+	"github.com/PrasanBora/llm-inference-gateway/internal/canonical"
+	"github.com/PrasanBora/llm-inference-gateway/internal/provider"
+)
+
+// Ctx is the in-flight state of a single request (04-system-design §3).
+//
+// It is created at ingress, mutated by each stage under the read/write
+// discipline of 04 §2.1, and discarded at egress. It is the ONLY per-request
+// state in the data plane: it lives entirely in memory for the life of one
+// request and is never shared between requests or persisted. That is what
+// allows the request path to be stateless *between* requests (ADR-0002) while
+// still carrying rich state *within* one.
+//
+// Two invariants the type enforces:
+//
+//   - Ctx NEVER holds a secret. Provider keys are fetched by the adapter from
+//     the secret cache at call time and held only in the local call scope.
+//     Putting a secret here would risk it into logs and traces (04 §3).
+//   - Ctx is append-mostly. Stages add their outputs; they rarely mutate a
+//     predecessor's fields. This makes it cheap to snapshot for a trace.
+type Ctx struct {
+	// RequestID is the correlation id — the join key across every log, span,
+	// and meter event.
+	RequestID string
+
+	// ReceivedAt is the wall-clock start; the basis of end-to-end latency.
+	ReceivedAt time.Time
+
+	// Deadline is the ABSOLUTE instant by which the request must complete
+	// (ADR-0012). It is threaded through every stage and every attempt, so
+	// retry × failover cannot silently blow the end-to-end promise. In Go this
+	// rides on the request context.Context; this field records it for telemetry
+	// and for stages that need to compute remaining budget.
+	Deadline time.Time
+
+	// Stream is fixed at ingress and honored end to end.
+	Stream bool
+
+	// Principal is present and trustworthy after ingress, or the request was
+	// rejected. No stage after ingress re-checks the credential (04 §2.2).
+	Principal auth.Principal
+
+	// Canonical is the spine: the vendor-free request. Everything after
+	// normalization consumes this and never re-parses the raw body.
+	Canonical *canonical.Request
+
+	// Route is the ordered failover plan produced by routing — a plan, not a
+	// single pick, which is what makes failover a data-plane concern rather
+	// than a router re-entry (04 §2.6).
+	Route []Candidate
+
+	// Attempts is the full history of every provider attempt: the audit trail
+	// for failover and post-hoc debugging.
+	Attempts []canonical.Attempt
+
+	// Response is the result in canonical form. Egress does not know which
+	// vendor served it.
+	Response *canonical.Response
+
+	// StreamHandle is the live upstream stream for a streaming request. Exactly
+	// one of Response and StreamHandle is set on success. Egress owns closing
+	// it — the stage that opened it must not, because the pump outlives the
+	// stage that started it.
+	StreamHandle provider.Stream
+
+	// Cache records the cache stage's outcome.
+	Cache canonical.CacheOutcome
+
+	// Accounting carries token and cost state through reserve-then-reconcile
+	// (04 §2.3, ADR-0006).
+	Accounting Accounting
+
+	// Spans is the per-stage timing and status ledger — the runtime form of the
+	// latency budget in 04 §8.
+	Spans []Span
+
+	// PolicySnapshotVersion records which config version served this request
+	// (ADR-0014), making "was this decided under stale policy?" answerable.
+	PolicySnapshotVersion int64
+
+	// Degradations records every fail-open / last-known-good / best-effort
+	// event taken while serving this request (04 §9). It is a first-class
+	// field, not an afterthought: it turns the degradation ladder from a
+	// design-doc concept into a per-request observable.
+	Degradations []canonical.Degradation
+
+	mu sync.Mutex
+}
+
+// Candidate is one concrete target in the routing plan (04 §2.6).
+type Candidate struct {
+	Provider string
+	Model    string
+	Region   string
+	// Reason records why the router chose this candidate and its position in
+	// the failover order (08-routing-engine §10).
+	Reason string
+}
+
+// Accounting is the token/cost state for reserve-then-reconcile (04 §2.3).
+//
+// The limiter reserves against a pre-flight estimate before normalization has
+// even run, then egress reconciles to the true count once the provider reports.
+// Estimated values are never presented as actual (06 §4.1).
+type Accounting struct {
+	ReservationID string
+
+	EstInputTokens int
+
+	// True* are filled in post-response. Pointers distinguish "not yet
+	// reconciled" from "reconciled to zero".
+	TrueInputTokens *int
+	OutputTokens    *int
+
+	PriceSnapshot string
+	CostAmount    string
+	Currency      string
+}
+
+// Span is one stage's timing and outcome record.
+type Span struct {
+	Stage  string
+	Start  time.Time
+	End    time.Time
+	Status StageStatus
+	Err    error
+}
+
+// Duration returns the span's elapsed time.
+func (s Span) Duration() time.Duration { return s.End.Sub(s.Start) }
+
+// StageStatus is a stage's outcome (04 §2.1).
+type StageStatus string
+
+const (
+	StatusOK       StageStatus = "ok"
+	StatusDegraded StageStatus = "degraded"
+	StatusError    StageStatus = "error"
+)
+
+// NewCtx seeds a context at ingress.
+func NewCtx(requestID string, now time.Time, deadline time.Time) *Ctx {
+	return &Ctx{
+		RequestID:  requestID,
+		ReceivedAt: now,
+		Deadline:   deadline,
+		Cache:      canonical.CacheOutcome{Outcome: "bypass"},
+	}
+}
+
+// RecordSpan appends a stage span. Safe for concurrent use because streaming
+// stages may record from the pump goroutine.
+func (c *Ctx) RecordSpan(s Span) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.Spans = append(c.Spans, s)
+}
+
+// RecordDegradation appends a degradation event (04 §9).
+func (c *Ctx) RecordDegradation(stage, kind, reason string) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.Degradations = append(c.Degradations, canonical.Degradation{
+		Stage: stage, Kind: kind, Reason: reason,
+	})
+}
+
+// RecordAttempt appends an upstream attempt record.
+func (c *Ctx) RecordAttempt(a canonical.Attempt) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.Attempts = append(c.Attempts, a)
+}
+
+// Snapshot returns copies of the mutable slices, for telemetry emission without
+// racing an in-flight stage.
+func (c *Ctx) Snapshot() (spans []Span, attempts []canonical.Attempt, degradations []canonical.Degradation) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	spans = append(spans, c.Spans...)
+	attempts = append(attempts, c.Attempts...)
+	degradations = append(degradations, c.Degradations...)
+	return spans, attempts, degradations
+}
+
+// UpstreamLatency sums the latency of all upstream attempts.
+func (c *Ctx) UpstreamLatency() int64 {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	var total int64
+	for _, a := range c.Attempts {
+		total += a.LatencyMS
+	}
+	return total
+}
+
+// GatewayMeta assembles the response metadata block (05 §6.4).
+func (c *Ctx) GatewayMeta(now time.Time) canonical.GatewayMeta {
+	spans, attempts, degradations := c.Snapshot()
+
+	meta := canonical.GatewayMeta{
+		RequestID:    c.RequestID,
+		Cache:        c.Cache,
+		Attempts:     attempts,
+		Degradations: degradations,
+		LatencyMS: canonical.LatencyBreakdown{
+			Total:    now.Sub(c.ReceivedAt).Milliseconds(),
+			Upstream: c.UpstreamLatency(),
+		},
+	}
+
+	for _, s := range spans {
+		if s.Stage == StageCache {
+			meta.LatencyMS.CacheLookup = s.Duration().Milliseconds()
+		}
+	}
+
+	// ServedBy is the LAST successful attempt — with failover, earlier attempts
+	// failed and did not produce the answer.
+	for i := len(attempts) - 1; i >= 0; i-- {
+		if attempts[i].Outcome == "success" {
+			meta.ServedBy = &canonical.ServedBy{
+				Provider: attempts[i].Provider,
+				Model:    attempts[i].Model,
+			}
+			break
+		}
+	}
+
+	// Failover occurred iff more than one attempt was made and the last
+	// succeeded on a different target than the first.
+	if len(attempts) > 1 {
+		first, last := attempts[0], attempts[len(attempts)-1]
+		if first.Provider != last.Provider || first.Model != last.Model {
+			meta.Failover = &canonical.FailoverInfo{
+				Occurred: true,
+				Reason:   first.ErrorClass,
+				From:     first.Provider,
+				To:       last.Provider,
+			}
+		}
+	}
+
+	if c.Canonical != nil {
+		target := c.Canonical.Model.Logical
+		if target == "" {
+			target = "capability-selector"
+		}
+		meta.Routing = &canonical.RoutingInfo{Target: target, Decision: "static"}
+	}
+
+	return meta
+}
