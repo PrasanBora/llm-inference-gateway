@@ -6,6 +6,7 @@ import (
 	"time"
 
 	"github.com/PrasanBora/llm-inference-gateway/internal/canonical"
+	"github.com/PrasanBora/llm-inference-gateway/internal/obs"
 )
 
 // Stage names. Each corresponds to a module in 04-system-design §2.
@@ -94,6 +95,18 @@ func (p *Pipeline) runStage(ctx context.Context, c *Ctx, stage Stage) (err error
 		return canonical.Wrap(canonical.CodeTimeout, err,
 			"request deadline exceeded before stage %q", stage.Name())
 	}
+
+	// Open the telemetry span for this stage (13 §5, ADR-0010). The span is
+	// derived from ctx, so the returned ctx must be the one handed to the stage
+	// or its children attach to the wrong parent.
+	//
+	// DEFER ORDERING IS LOAD-BEARING HERE. Defers run LIFO, so registering the
+	// span's End before the recover below means the recover runs FIRST and has
+	// already assigned the named `err` by the time EndSpan reads it. Reverse
+	// these two and a panicking stage records a *successful* span — the failure
+	// would be invisible in exactly the case you most need it.
+	ctx, span := obs.StartSpan(ctx, stage.Name())
+	defer func() { obs.EndSpan(span, err) }()
 
 	// A panic in one stage must not take down the process and must not leak a
 	// Go runtime message to the caller. It becomes a typed internal error, and

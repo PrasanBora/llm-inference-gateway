@@ -47,11 +47,35 @@ func run() error {
 
 	authn := auth.NewAuthenticator(auth.NewStaticStore(buildKeyRecords(cfg)))
 
+	rootCtx := context.Background()
+
+	// Telemetry starts before the listener so the first request is instrumented.
+	// An error here is a CONFIGURATION fault only — a dead or unreachable
+	// collector never fails this call, because 04 §2.9 forbids telemetry from
+	// being a hard dependency of the request path.
+	tel, err := obs.Start(rootCtx, obs.Config{
+		Enabled:          cfg.Telemetry.Enabled,
+		ServiceName:      "llm-inference-gateway",
+		ServiceVersion:   ingress.Version,
+		Environment:      cfg.Telemetry.Environment,
+		Endpoint:         cfg.Telemetry.OTLPEndpoint,
+		Insecure:         cfg.Telemetry.OTLPInsecure,
+		TraceSampleRatio: cfg.Telemetry.TraceSampleRatio,
+		MetricInterval:   cfg.Telemetry.MetricInterval,
+		ExportTimeout:    cfg.Telemetry.ExportTimeout,
+		BatchTimeout:     cfg.Telemetry.BatchTimeout,
+		MaxQueueSize:     cfg.Telemetry.MaxQueueSize,
+		CardinalityLimit: cfg.Telemetry.CardinalityLimit,
+	}, log)
+	if err != nil {
+		return fmt.Errorf("start telemetry: %w", err)
+	}
+
 	// draining gates readiness during graceful shutdown. A draining instance
 	// must fail readiness so the load balancer stops sending it new work, while
 	// staying live long enough to finish in-flight streams (04 §9, Phase 7).
 	var draining atomic.Bool
-	srv := ingress.NewServer(snap, registry, authn, log, func() bool { return !draining.Load() })
+	srv := ingress.NewServer(snap, registry, authn, log, tel, func() bool { return !draining.Load() })
 
 	httpServer := &http.Server{
 		Addr:    cfg.Server.Addr,
@@ -99,6 +123,15 @@ func run() error {
 		log.Warn("graceful shutdown did not complete in time", "error", err.Error())
 		return err
 	}
+
+	// Flush telemetry AFTER the server drains: spans and metrics from the last
+	// in-flight requests are only complete once those requests are. A failure
+	// here costs observability of the final moments, never correctness, so it
+	// is logged rather than returned.
+	if err := tel.Shutdown(shutdownCtx); err != nil {
+		log.Warn("telemetry did not flush cleanly", "error", err.Error())
+	}
+
 	log.Info("shutdown complete")
 	return nil
 }

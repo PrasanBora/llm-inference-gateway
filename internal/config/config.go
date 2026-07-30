@@ -125,6 +125,46 @@ type Telemetry struct {
 	// must stay that way: prompt content is the most sensitive data the
 	// gateway touches, and logging it is opt-in and governed (13 §6, 14 §7).
 	LogPrompts bool `yaml:"log_prompts"`
+
+	// Enabled turns on OTel traces and metrics (ADR-0010). It defaults to
+	// FALSE so that neither tests nor a bare `make run` require a collector;
+	// structured logging is unconditional and does not depend on this.
+	Enabled bool `yaml:"enabled"`
+
+	// Environment is the deployment stage stamped on every span and metric. It
+	// is a low-cardinality dimension on the 13 §3 allowlist.
+	Environment string `yaml:"environment"`
+
+	// OTLPEndpoint is the collector address. Leaving it empty lets the SDK read
+	// OTEL_EXPORTER_OTLP_ENDPOINT, which deploy/docker-compose.yaml already
+	// sets — so the dev environment needs no config change.
+	OTLPEndpoint string `yaml:"otlp_endpoint"`
+
+	// OTLPInsecure disables transport security. Acceptable for a collector on
+	// the same host or pod network; never across a trust boundary.
+	OTLPInsecure bool `yaml:"otlp_insecure"`
+
+	// TraceSampleRatio is the head-based sampling ratio (13 §5.3). Traces are
+	// the most expensive signal per request, and 13 §11 makes retention cost a
+	// first-class concern, so this is a cost dial rather than a detail.
+	TraceSampleRatio float64 `yaml:"trace_sample_ratio"`
+
+	MetricInterval time.Duration `yaml:"metric_interval"`
+	ExportTimeout  time.Duration `yaml:"export_timeout"`
+	BatchTimeout   time.Duration `yaml:"batch_timeout"`
+
+	// MaxQueueSize and MaxExportBatchSize bound the telemetry buffer. They are
+	// the mechanism behind "buffer then drop" (04 §2.9): a bounded queue is
+	// what makes a dead collector cost dropped spans instead of blocked
+	// requests.
+	MaxQueueSize       int `yaml:"max_queue_size"`
+	MaxExportBatchSize int `yaml:"max_export_batch_size"`
+
+	// CardinalityLimit is the SDK-enforced ceiling on distinct metric attribute
+	// sets (13 §3.5) — the third layer under the code-level allowlist and the
+	// collector's drop processor. A cardinality blowout is a cost incident, so
+	// it gets defense in depth.
+	CardinalityLimit int `yaml:"cardinality_limit"`
 }
 
 // Defaults returns a configuration with every field set to a safe value.

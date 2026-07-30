@@ -19,6 +19,8 @@ import (
 	"github.com/PrasanBora/llm-inference-gateway/internal/gateway"
 	"github.com/PrasanBora/llm-inference-gateway/internal/obs"
 	"github.com/PrasanBora/llm-inference-gateway/internal/provider"
+
+	"go.opentelemetry.io/otel/trace"
 )
 
 // Version is stamped into health responses; overridden at build time.
@@ -30,6 +32,7 @@ type Server struct {
 	registry *provider.Registry
 	authn    *auth.Authenticator
 	log      *slog.Logger
+	tel      *obs.Telemetry
 	pipeline *gateway.Pipeline
 
 	// ready gates /health/ready. Liveness and readiness are distinct: a live
@@ -39,18 +42,27 @@ type Server struct {
 }
 
 // NewServer builds the ingress.
+//
+// tel may be nil, in which case telemetry is a no-op. That is deliberate: tests
+// and a bare `make run` must not require a collector, and 04 §2.9 forbids
+// telemetry from being a hard dependency of the request path.
 func NewServer(
 	snap *config.Snapshot,
 	registry *provider.Registry,
 	authn *auth.Authenticator,
 	log *slog.Logger,
+	tel *obs.Telemetry,
 	ready func() bool,
 ) *Server {
+	if tel == nil {
+		tel = obs.Disabled()
+	}
 	return &Server{
 		snap:     snap,
 		registry: registry,
 		authn:    authn,
 		log:      log,
+		tel:      tel,
 		ready:    ready,
 		pipeline: gateway.NewPipeline(
 			gateway.NormalizeStage(),
@@ -92,6 +104,13 @@ func (s *Server) withRequestContext(next http.Handler) http.Handler {
 
 		ctx := obs.WithRequestID(r.Context(), requestID)
 		ctx = obs.WithLogger(ctx, log)
+
+		// The root span for this request. It extracts an inbound W3C
+		// traceparent, so a caller that is already tracing sees the gateway as
+		// part of their trace rather than as an opaque hop (13 §5.2).
+		ctx, span := obs.StartRequestSpan(ctx, r.Header)
+		defer span.End()
+
 		r = r.WithContext(ctx)
 
 		// Echo the correlation id even on failures, so a caller can always cite
@@ -121,6 +140,17 @@ func (s *Server) authenticated(next func(http.ResponseWriter, *http.Request, aut
 			// Log the rejection WITHOUT the credential. The header value never
 			// reaches the logger (14 §6).
 			obs.Logger(r.Context()).Info("authentication rejected")
+
+			// Count it. A rejected request is still a request, and an auth
+			// failure spike is exactly the signal an operator needs to see —
+			// recording only requests that got past the door would hide it.
+			// No principal exists yet, so the dimensions carry none.
+			s.tel.Metrics.RecordRequest(r.Context(), obs.Dimensions{
+				RequestID:  obs.RequestID(r.Context()),
+				StatusCode: obs.StatusCodeFor(err),
+				ErrorCode:  string(err.Code),
+			}, obs.Latency{})
+
 			writeError(w, r, err)
 			return
 		}
@@ -282,27 +312,87 @@ func (s *Server) handleChatCompletions(w http.ResponseWriter, r *http.Request, p
 	c.Canonical = &req
 	c.Stream = req.Stream
 
+	// Dimensions are seeded with what is known now and enriched at egress with
+	// what only the pipeline can supply (which provider served, cache outcome,
+	// whether failover happened).
+	dims := obs.Dimensions{
+		RequestID:    requestID,
+		Streaming:    req.Stream,
+		User:         req.User,
+		ModelLogical: req.Model.Logical,
+	}.WithPrincipal(principal)
+
+	// In-flight gauge. The deferred close is what makes it a gauge rather than
+	// a leak: every path out of this handler decrements it.
+	defer s.tel.Metrics.BeginRequest(ctx, dims)()
+
 	if err := s.pipeline.Run(ctx, c); err != nil {
-		s.finishWithError(ctx, w, r, c, err)
+		s.finishWithError(ctx, w, r, c, dims, err)
 		return
 	}
 
 	if c.Stream {
-		s.writeStream(ctx, w, r, c, cfg)
+		s.writeStream(ctx, w, r, c, dims, cfg)
 		return
 	}
-	s.writeUnary(ctx, w, r, c)
+	s.writeUnary(ctx, w, r, c, dims)
 }
 
-func (s *Server) writeUnary(ctx context.Context, w http.ResponseWriter, r *http.Request, c *gateway.Ctx) {
+// recordOutcome enriches the dimensions with what the pipeline discovered and
+// emits the terminal telemetry for one request.
+//
+// It must be called EXACTLY ONCE per request — RecordRequest emits the error
+// counter itself when the status is not OK, so a second call double-counts.
+func (s *Server) recordOutcome(
+	ctx context.Context,
+	c *gateway.Ctx,
+	dims obs.Dimensions,
+	meta canonical.GatewayMeta,
+	err error,
+) obs.Dimensions {
+	dims.StatusCode = obs.StatusCodeFor(err)
+	dims.CacheOutcome = c.Cache.Outcome
+	if meta.ServedBy != nil {
+		dims.Provider = meta.ServedBy.Provider
+		dims.ProviderModel = meta.ServedBy.Model
+		dims.Region = meta.ServedBy.Region
+	}
+	if meta.Failover != nil {
+		dims.IsFailover = meta.Failover.Occurred
+	}
+	if n := len(meta.Attempts); n > 0 {
+		dims.AttemptNumber = n - 1
+	}
+	if meta.Routing != nil {
+		dims.RoutingStrategy = meta.Routing.Decision
+	}
+	if err != nil {
+		dims.ErrorCode = string(canonical.AsError(err).Code)
+	}
+
+	obs.SetSpanDimensions(trace.SpanFromContext(ctx), dims)
+
+	// Durations come from time.Duration, not from the millisecond fields in the
+	// response. The contract reports integer milliseconds, and the p50 budget is
+	// 3 ms — truncating there would put roughly a third of the promise inside
+	// the measurement error, per the NFR-LAT note in test/latency.
+	s.tel.Metrics.RecordRequest(ctx, dims, obs.Latency{
+		Total:    time.Since(c.ReceivedAt),
+		Upstream: time.Duration(c.UpstreamLatency()) * time.Millisecond,
+	})
+	return dims
+}
+
+func (s *Server) writeUnary(ctx context.Context, w http.ResponseWriter, r *http.Request, c *gateway.Ctx, dims obs.Dimensions) {
 	if c.Response == nil {
-		s.finishWithError(ctx, w, r, c,
+		s.finishWithError(ctx, w, r, c, dims,
 			canonical.Newf(canonical.CodeInternal, "pipeline produced no response"))
 		return
 	}
 
 	c.Response.ID = c.RequestID
 	c.Response.Gateway = c.GatewayMeta(time.Now())
+	s.recordOutcome(ctx, c, dims, c.Response.Gateway, nil)
 
 	obs.Logger(ctx).Info("request completed",
 		"stream", false,
@@ -323,10 +413,11 @@ func (s *Server) writeStream(
 	w http.ResponseWriter,
 	r *http.Request,
 	c *gateway.Ctx,
+	dims obs.Dimensions,
 	cfg *config.Config,
 ) {
 	if c.StreamHandle == nil {
-		s.finishWithError(ctx, w, r, c,
+		s.finishWithError(ctx, w, r, c, dims,
 			canonical.Newf(canonical.CodeInternal, "pipeline produced no stream"))
 		return
 	}
@@ -334,13 +425,21 @@ func (s *Server) writeStream(
 	sw, err := newSSEWriter(w, c.RequestID)
 	if err != nil {
 		_ = c.StreamHandle.Close()
-		s.finishWithError(ctx, w, r, c,
+		s.finishWithError(ctx, w, r, c, dims,
 			canonical.Wrap(canonical.CodeInternal, err, "streaming is not supported by this server"))
 		return
 	}
 
 	meta := c.GatewayMeta(time.Now())
 	res := pumpStream(ctx, sw, c.StreamHandle, c, cfg.Server.StreamTimeouts, meta.ServedBy)
+
+	// A stream's outcome is only known once the pump finishes, so its terminal
+	// telemetry is recorded here rather than before the first byte.
+	var streamErr error
+	if res.Err != nil {
+		streamErr = res.Err
+	}
+	s.recordOutcome(ctx, c, dims, c.GatewayMeta(time.Now()), streamErr)
 	logStreamOutcome(ctx, c, res)
 }
 
@@ -350,9 +449,11 @@ func (s *Server) finishWithError(
 	w http.ResponseWriter,
 	r *http.Request,
 	c *gateway.Ctx,
+	dims obs.Dimensions,
 	err error,
 ) {
 	ce := canonical.AsError(err).WithRequestID(c.RequestID)
+	s.recordOutcome(ctx, c, dims, c.GatewayMeta(time.Now()), ce)
 
 	// Log the full chain server-side — including the wrapped upstream cause,
 	// which is deliberately absent from the response body (14 §6, §7).

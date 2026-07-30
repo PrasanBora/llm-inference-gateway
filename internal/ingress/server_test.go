@@ -118,6 +118,8 @@ func newHarness(t *testing.T) *harness {
 		registry,
 		auth.NewAuthenticator(store),
 		log,
+		// nil telemetry -> obs.Disabled(): tests must not need a collector.
+		nil,
 		func() bool { return true },
 	)
 
@@ -924,6 +926,7 @@ func TestDrainingFailsReadinessButNotLiveness(t *testing.T) {
 		provider.NewRegistry(anthropic.New(anthropic.WithBaseURL(upstream.URL))),
 		auth.NewAuthenticator(auth.NewStaticStore(nil)),
 		slog.New(slog.NewJSONHandler(io.Discard, nil)),
+		nil,                          // telemetry disabled: tests must not need a collector
 		func() bool { return false }, // draining
 	)
 	ts := httptest.NewServer(srv.Handler())
@@ -1051,6 +1054,7 @@ func TestOversizedRequestIsRejectedAtTheDoor(t *testing.T) {
 			Principal: auth.Principal{Team: "t", Product: "p", Environment: "e"},
 		}})),
 		slog.New(slog.NewJSONHandler(io.Discard, nil)),
+		nil, // telemetry disabled
 		func() bool { return true },
 	)
 	ts := httptest.NewServer(srv.Handler())

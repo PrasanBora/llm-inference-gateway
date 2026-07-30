@@ -93,6 +93,10 @@ func newGateway(t testing.TB) (*httptest.Server, *mockprovider.Server) {
 		}})),
 		// Discard logs: writing them would measure the log sink, not the gateway.
 		slog.New(slog.NewJSONHandler(io.Discard, &slog.HandlerOptions{Level: slog.LevelError})),
+		// Telemetry off: instrumenting the measurement would measure the
+		// instrumentation. 04 §2.9 requires it be free when disabled; the
+		// obs tests assert that separately.
+		nil,
 		func() bool { return true },
 	)
 
