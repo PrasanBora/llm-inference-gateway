@@ -17,6 +17,7 @@ import (
 	"github.com/PrasanBora/llm-inference-gateway/internal/cache"
 	"github.com/PrasanBora/llm-inference-gateway/internal/config"
 	"github.com/PrasanBora/llm-inference-gateway/internal/ingress"
+	"github.com/PrasanBora/llm-inference-gateway/internal/limiter"
 	"github.com/PrasanBora/llm-inference-gateway/internal/obs"
 	"github.com/PrasanBora/llm-inference-gateway/internal/provider"
 	"github.com/PrasanBora/llm-inference-gateway/internal/provider/anthropic"
@@ -81,11 +82,16 @@ func run() error {
 		return err
 	}
 
+	lim, err := buildLimiter(cfg)
+	if err != nil {
+		return err
+	}
+
 	// draining gates readiness during graceful shutdown. A draining instance
 	// must fail readiness so the load balancer stops sending it new work, while
 	// staying live long enough to finish in-flight streams (04 §9, Phase 7).
 	var draining atomic.Bool
-	srv := ingress.NewServer(snap, registry, authn, log, tel, cch, func() bool { return !draining.Load() })
+	srv := ingress.NewServer(snap, registry, authn, log, tel, cch, lim, func() bool { return !draining.Load() })
 
 	httpServer := &http.Server{
 		Addr:    cfg.Server.Addr,
@@ -269,4 +275,37 @@ func buildCache(cfg config.Config) (*cache.Cache, error) {
 		opts = append(opts, cache.WithWriteTimeout(cfg.Cache.WriteTimeout))
 	}
 	return cache.New(store, policy, opts...), nil
+}
+
+// buildLimiter constructs the token-aware rate limiter (09-rate-limiter).
+//
+// A nil limiter is a supported outcome: LimiterStage treats it as a
+// pass-through. That is correct for a single-tenant local run and wrong for
+// anything multi-tenant, which is why an empty policy is silent rather than an
+// error — the operator who wants limits writes them, and the operator who does
+// not should not be forced to.
+func buildLimiter(cfg config.Config) (*limiter.Limiter, error) {
+	if len(cfg.Limiter.Limits) == 0 && len(cfg.Limiter.Partitions) == 0 {
+		return nil, nil
+	}
+
+	// The limiter shares the cache's Redis address when one is configured. Both
+	// are the "Redis-class store for hot shared state" of ADR-0005; running two
+	// separate deployments for them would double the operational surface for no
+	// isolation benefit, since neither can function without it.
+	var store limiter.Store
+	if len(cfg.Cache.Redis.Addrs) == 0 {
+		// In-process counters. Enforcement is then PER INSTANCE, so a fleet of N
+		// instances admits up to N times the configured allowance. Acceptable for
+		// local development; 09 §5 requires the shared store in a fleet.
+		store = limiter.NewMemoryStore()
+	} else {
+		store = limiter.NewRedisStore(redis.NewUniversalClient(&redis.UniversalOptions{
+			Addrs:    cfg.Cache.Redis.Addrs,
+			Password: os.Getenv(cfg.Cache.Redis.PasswordEnv),
+			DB:       cfg.Cache.Redis.DB,
+		}), limiter.RedisOptions{})
+	}
+
+	return limiter.New(cfg.Limiter, limiter.Options{Store: store})
 }

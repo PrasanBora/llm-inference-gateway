@@ -17,6 +17,8 @@ import (
 	"time"
 
 	"gopkg.in/yaml.v3"
+
+	"github.com/PrasanBora/llm-inference-gateway/internal/limiter"
 )
 
 // Config is a full configuration snapshot.
@@ -30,7 +32,12 @@ type Config struct {
 	Models    map[string]Model    `yaml:"models"`
 	Auth      Auth                `yaml:"auth"`
 	Cache     Cache               `yaml:"cache"`
-	Telemetry Telemetry           `yaml:"telemetry"`
+
+	// Limiter is the rate-limit and budget policy (09-rate-limiter). An empty
+	// policy means no limits are enforced, which is correct for local
+	// development and wrong for anything multi-tenant.
+	Limiter   limiter.Policy `yaml:"limiter"`
+	Telemetry Telemetry      `yaml:"telemetry"`
 }
 
 // Server holds ingress settings.

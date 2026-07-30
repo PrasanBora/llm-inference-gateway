@@ -64,6 +64,7 @@ func serveWith(t *testing.T, baseURL string, cand config.Candidate) *httptest.Se
 		slog.New(slog.NewJSONHandler(io.Discard, &slog.HandlerOptions{Level: slog.LevelError})),
 		nil, // telemetry disabled
 		nil, // cache disabled: a hit would mask which provider answered
+		nil, // limiter disabled: LimiterStage is a pass-through
 		func() bool { return true },
 	)
 	ts := httptest.NewServer(srv.Handler())

@@ -10,6 +10,7 @@ import (
 	"github.com/PrasanBora/llm-inference-gateway/internal/cache"
 	"github.com/PrasanBora/llm-inference-gateway/internal/canonical"
 	"github.com/PrasanBora/llm-inference-gateway/internal/config"
+	"github.com/PrasanBora/llm-inference-gateway/internal/limiter"
 	"github.com/PrasanBora/llm-inference-gateway/internal/provider"
 )
 
@@ -142,6 +143,111 @@ func dedupe(in []canonical.Capability) []canonical.Capability {
 		}
 	}
 	return out
+}
+
+// LimiterStage admits or sheds the request (04 §2.3, 09-rate-limiter).
+//
+// # Position, and one honest gap
+//
+// 09 §1 argues the limiter must precede normalization, cache, and routing
+// because "rejection is only a defense if it happens before the thing being
+// defended". This stage is therefore FIRST in the chain, and a shed request
+// costs one identity resolution plus one store round trip — no cache key, no
+// routing decision, no provider socket.
+//
+// The gap worth stating plainly: ingress decodes the JSON body before the
+// pipeline runs, so a shed request has already paid that decode. Closing it
+// means moving admission ahead of the body read, which is the ingress
+// admission-control work in Phase 7 — not something to fake here. The bound
+// that limits the damage today is the MaxRequestBytes reader in ingress.
+//
+// # What it reserves against
+//
+// A coarse, provider-agnostic estimate derived from body size — ADR-0016
+// phase 1. That ADR exists because two design docs contradicted each other on
+// whether estimation precedes or follows routing; the resolution is that this
+// gate is CONSERVATIVE (it may decline to reject, but never admits what the
+// authoritative post-routing check would refuse), and the precise reservation
+// against the target's own tokenizer is phase 2. Phase 2 is not yet
+// implemented, so today a hard cost ceiling is enforced against the coarse
+// figure alone — recorded here because it is a real limitation, not a detail.
+func LimiterStage(lim *limiter.Limiter) Stage {
+	return StageFunc{StageName: StageLimiter, Fn: func(ctx context.Context, c *Ctx) error {
+		if lim == nil {
+			return nil
+		}
+
+		req := limiter.Request{
+			RequestID:      c.RequestID,
+			Principal:      c.Principal,
+			Stream:         c.Stream,
+			EstInputTokens: lim.Policy().EstimateInputTokens(c.RawBodyBytes),
+		}
+		// The model hint and max_tokens are read from the canonical form when it
+		// is available. They are hints: per ADR-0016 the gate must not depend on
+		// them, because pre-routing there is no guarantee of which concrete
+		// model answers.
+		if c.Canonical != nil {
+			req.ModelHint = c.Canonical.Model.Logical
+			if c.Canonical.MaxTokens != nil {
+				req.MaxTokens = *c.Canonical.MaxTokens
+			}
+		}
+
+		dec := lim.Reserve(ctx, req)
+
+		// Every fail-open / fail-closed choice the limiter made is recorded on
+		// the request, so ADR-0013's posture is observable after the fact rather
+		// than inferred from a log (04 §3, §9).
+		for _, d := range dec.Degradations {
+			c.RecordDegradation(StageLimiter, d.Kind, d.Reason)
+		}
+		c.LimitSignal = dec.Signal
+
+		if !dec.Admitted {
+			if dec.Err != nil {
+				return dec.Err
+			}
+			return canonical.Newf(canonical.CodeRateLimited, "request was not admitted")
+		}
+
+		c.Reservation = dec.Reservation
+		if dec.Reservation != nil {
+			c.Accounting.ReservationID = dec.Reservation.ID
+		}
+		c.Accounting.EstInputTokens = req.EstInputTokens
+		return nil
+	}}
+}
+
+// SettleLimiter reconciles the reservation against the provider-reported actual
+// (ADR-0006's settle step, ADR-0016 phase 3).
+//
+// Called from egress on every path that consumed a reservation. Failing to call
+// it leaks the reservation until its TTL sweep, which would make a tenant look
+// busier than it is and shed traffic it should have admitted.
+func SettleLimiter(ctx context.Context, lim *limiter.Limiter, c *Ctx, usage canonical.Usage) {
+	res, ok := c.Reservation.(*limiter.Reservation)
+	if !ok || res == nil || lim == nil {
+		return
+	}
+	_, _ = lim.Settle(ctx, res, limiter.Usage{
+		InputTokens:  usage.PromptTokens,
+		OutputTokens: usage.CompletionTokens,
+	})
+}
+
+// CancelLimiter refunds the untouched tail of a reservation when a stream is
+// abandoned.
+//
+// It charges what was generated and refunds what was not — cancellation stops
+// further spend but does not make already-generated tokens free (05 §7.4).
+func CancelLimiter(ctx context.Context, lim *limiter.Limiter, c *Ctx) {
+	res, ok := c.Reservation.(*limiter.Reservation)
+	if !ok || res == nil || lim == nil {
+		return
+	}
+	_, _ = lim.Cancel(ctx, res)
 }
 
 // CacheStage looks the request up before routing (04 §2.5, 07-cache-design).

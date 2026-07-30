@@ -95,9 +95,27 @@ type Ctx struct {
 	// hit (re-writing a hit would renew its TTL past its own staleness bound).
 	CacheWriteback any
 
+	// RawBodyBytes is the inbound body size, set by ingress.
+	//
+	// It is what the limiter's coarse gate estimates from (ADR-0016 phase 1):
+	// pre-routing there is no provider tokenizer to use, so a length-based
+	// figure is the honest input. It is deliberately a size and not a parsed
+	// token count — see LimiterStage on why the gate must stay cheap.
+	RawBodyBytes int
+
 	// Accounting carries token and cost state through reserve-then-reconcile
 	// (04 §2.3, ADR-0006).
 	Accounting Accounting
+
+	// Reservation is the limiter's admission token, carried from the limiter
+	// stage to egress so the estimate can be settled against the actual
+	// (ADR-0006, ADR-0016 phase 3). Typed as any so this package does not
+	// depend on the limiter's concrete types.
+	Reservation any
+
+	// LimitSignal carries the quota/budget headers the response must surface
+	// (09 §8). Typed as any for the same reason.
+	LimitSignal any
 
 	// Spans is the per-stage timing and status ledger — the runtime form of the
 	// latency budget in 04 §8.

@@ -6,9 +6,11 @@
 package ingress
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
+	"io"
 	"log/slog"
 	"net/http"
 	"time"
@@ -18,6 +20,7 @@ import (
 	"github.com/PrasanBora/llm-inference-gateway/internal/canonical"
 	"github.com/PrasanBora/llm-inference-gateway/internal/config"
 	"github.com/PrasanBora/llm-inference-gateway/internal/gateway"
+	"github.com/PrasanBora/llm-inference-gateway/internal/limiter"
 	"github.com/PrasanBora/llm-inference-gateway/internal/obs"
 	"github.com/PrasanBora/llm-inference-gateway/internal/provider"
 
@@ -35,6 +38,7 @@ type Server struct {
 	log      *slog.Logger
 	tel      *obs.Telemetry
 	cache    *cache.Cache
+	limiter  *limiter.Limiter
 	pipeline *gateway.Pipeline
 
 	// ready gates /health/ready. Liveness and readiness are distinct: a live
@@ -55,6 +59,7 @@ func NewServer(
 	log *slog.Logger,
 	tel *obs.Telemetry,
 	cch *cache.Cache,
+	lim *limiter.Limiter,
 	ready func() bool,
 ) *Server {
 	if tel == nil {
@@ -67,6 +72,7 @@ func NewServer(
 		log:      log,
 		tel:      tel,
 		cache:    cch,
+		limiter:  lim,
 		ready:    ready,
 
 		// Stage order is the pipeline of 04 §2.1. The cache sits between
@@ -75,6 +81,10 @@ func NewServer(
 		// decision and the provider call entirely. A nil cache makes CacheStage
 		// a pass-through, which is the removability property 04 §2.5 requires.
 		pipeline: gateway.NewPipeline(
+			// The limiter is FIRST: 09 §1 requires rejection be cheaper than
+			// admission, so a shed request must not pay for cache-key
+			// derivation, routing, or a provider socket.
+			gateway.LimiterStage(lim),
 			gateway.NormalizeStage(),
 			gateway.CacheStage(cch, snap),
 			gateway.RoutingStage(snap, registry),
@@ -292,8 +302,24 @@ func (s *Server) handleChatCompletions(w http.ResponseWriter, r *http.Request, p
 	// consumes any downstream budget (04 §2.2).
 	r.Body = http.MaxBytesReader(w, r.Body, cfg.Server.MaxRequestBytes)
 
+	// Read the body ourselves so its SIZE is known before the pipeline runs —
+	// that length is what the limiter's coarse gate estimates from (ADR-0016
+	// phase 1), since pre-routing there is no provider tokenizer to use.
+	body, readErr := io.ReadAll(r.Body)
+	if readErr != nil {
+		var maxErr *http.MaxBytesError
+		if errors.As(readErr, &maxErr) {
+			writeError(w, r, canonical.Newf(canonical.CodeInvalidRequest,
+				"request body exceeds the %d byte limit", cfg.Server.MaxRequestBytes))
+			return
+		}
+		writeError(w, r, canonical.Wrap(canonical.CodeInvalidRequest, readErr,
+			"could not read the request body"))
+		return
+	}
+
 	var req canonical.Request
-	dec := json.NewDecoder(r.Body)
+	dec := json.NewDecoder(bytes.NewReader(body))
 	dec.DisallowUnknownFields()
 	if err := dec.Decode(&req); err != nil {
 		var maxErr *http.MaxBytesError
@@ -322,6 +348,7 @@ func (s *Server) handleChatCompletions(w http.ResponseWriter, r *http.Request, p
 	c.Principal = principal
 	c.Canonical = &req
 	c.Stream = req.Stream
+	c.RawBodyBytes = len(body)
 
 	// Dimensions are seeded with what is known now and enriched at egress with
 	// what only the pipeline can supply (which provider served, cache outcome,
@@ -424,6 +451,12 @@ func (s *Server) writeUnary(ctx context.Context, w http.ResponseWriter, r *http.
 	if wb, ok := c.CacheWriteback.(*cache.Writeback); ok && wb != nil && s.cache != nil {
 		s.cache.WriteBehind(context.WithoutCancel(ctx), wb, c.Response, c.Response.Gateway.ServedBy)
 	}
+
+	// Settle the reservation against the provider-reported actual. Detached from
+	// ctx because the caller has been served and the request context is about to
+	// be cancelled — a reservation left unsettled would linger until its TTL
+	// sweep and make this tenant look busier than it is.
+	gateway.SettleLimiter(context.WithoutCancel(ctx), s.limiter, c, c.Response.Usage)
 }
 
 func (s *Server) writeStream(
@@ -471,6 +504,16 @@ func (s *Server) writeStream(
 		streamErr = res.Err
 	}
 	s.recordOutcome(ctx, c, dims, c.GatewayMeta(time.Now()), streamErr)
+
+	// A cancelled stream refunds the tail it never generated but keeps what it
+	// did (05 §7.4); any other ending settles against the final usage.
+	settleCtx := context.WithoutCancel(ctx)
+	if res.FinishReason == canonical.FinishCancelled {
+		gateway.CancelLimiter(settleCtx, s.limiter, c)
+	} else {
+		gateway.SettleLimiter(settleCtx, s.limiter, c, res.Usage)
+	}
+
 	logStreamOutcome(ctx, c, res)
 }
 
@@ -485,6 +528,11 @@ func (s *Server) finishWithError(
 ) {
 	ce := canonical.AsError(err).WithRequestID(c.RequestID)
 	s.recordOutcome(ctx, c, dims, c.GatewayMeta(time.Now()), ce)
+
+	// A failed request consumed no output tokens, but its reservation is real
+	// and must be released — otherwise a provider outage would progressively
+	// shed a tenant's own healthy traffic as unsettled reservations accumulate.
+	gateway.CancelLimiter(context.WithoutCancel(ctx), s.limiter, c)
 
 	// Log the full chain server-side — including the wrapped upstream cause,
 	// which is deliberately absent from the response body (14 §6, §7).

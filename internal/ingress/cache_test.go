@@ -69,6 +69,7 @@ func newCachedHarness(t *testing.T, store cache.Store) *cachedHarness {
 		slog.New(slog.NewJSONHandler(io.Discard, &slog.HandlerOptions{Level: slog.LevelError})),
 		nil, // telemetry disabled
 		cch,
+		nil, // limiter disabled: LimiterStage is a pass-through
 		func() bool { return true },
 	)
 
@@ -329,6 +330,7 @@ func TestNoCrossTenantCacheHit(t *testing.T) {
 		slog.New(slog.NewJSONHandler(io.Discard, &slog.HandlerOptions{Level: slog.LevelError})),
 		nil,
 		cache.New(store, cache.DefaultPolicy()),
+		nil, // limiter disabled: LimiterStage is a pass-through
 		func() bool { return true },
 	)
 	ts := httptest.NewServer(srv.Handler())
