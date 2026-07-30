@@ -13,12 +13,14 @@ import (
 	"io"
 	"log/slog"
 	"net/http"
+	"strconv"
 	"time"
 
 	"github.com/PrasanBora/llm-inference-gateway/internal/auth"
 	"github.com/PrasanBora/llm-inference-gateway/internal/cache"
 	"github.com/PrasanBora/llm-inference-gateway/internal/canonical"
 	"github.com/PrasanBora/llm-inference-gateway/internal/config"
+	"github.com/PrasanBora/llm-inference-gateway/internal/degrade"
 	"github.com/PrasanBora/llm-inference-gateway/internal/gateway"
 	"github.com/PrasanBora/llm-inference-gateway/internal/limiter"
 	"github.com/PrasanBora/llm-inference-gateway/internal/obs"
@@ -39,6 +41,7 @@ type Server struct {
 	tel      *obs.Telemetry
 	cache    *cache.Cache
 	limiter  *limiter.Limiter
+	health   *degrade.Health
 	pipeline *gateway.Pipeline
 
 	// ready gates /health/ready. Liveness and readiness are distinct: a live
@@ -60,6 +63,7 @@ func NewServer(
 	tel *obs.Telemetry,
 	cch *cache.Cache,
 	lim *limiter.Limiter,
+	health *degrade.Health,
 	ready func() bool,
 ) *Server {
 	if tel == nil {
@@ -73,6 +77,7 @@ func NewServer(
 		tel:      tel,
 		cache:    cch,
 		limiter:  lim,
+		health:   health,
 		ready:    ready,
 
 		// Stage order is the pipeline of 04 §2.1. The cache sits between
@@ -198,39 +203,68 @@ func (s *Server) handleHealth(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
+// handleReady reports readiness, and the DEGRADED-is-still-READY rule.
+//
+// This distinction is the single wiring mistake that would invert the whole
+// degradation ladder (ADR-0017 §4). A handler that returns 503 whenever the
+// status is not "ok" turns every cache blip — a fail-open rung whose entire
+// purpose is to keep serving — into an instance pulled out of the load
+// balancer. The ladder would then AMPLIFY the faults it exists to absorb.
+//
+// So: `degraded` returns 200 and names the affected rungs; only a BLOCKED rung,
+// a missing prerequisite, or draining returns 503.
 func (s *Server) handleReady(w http.ResponseWriter, r *http.Request) {
 	cfg := s.snap.Load()
 
 	resp := canonical.HealthResponse{
-		Status:  "ok",
+		Status:  degrade.StatusOK,
 		Version: Version,
 		Checks:  map[string]string{},
 	}
+	blocked := false
 
+	// The ladder's own view first, so its checks are visible even when a
+	// prerequisite below also fails.
+	if s.health != nil {
+		rep := s.health.Report()
+		resp.Status = rep.Status
+		resp.Degradations = rep.Degradations()
+		for k, v := range rep.Checks() {
+			resp.Checks[k] = v
+		}
+		if !rep.Ready {
+			blocked = true
+		}
+	}
+
+	// Hard prerequisites. Without these the instance cannot serve at all, which
+	// is blocked rather than degraded.
 	if len(cfg.Models) == 0 {
 		resp.Checks["config"] = "no logical models configured"
-		resp.Status = "unavailable"
+		blocked = true
 	} else {
 		resp.Checks["config"] = "ok"
+		resp.Checks["policy_version"] = strconv.FormatInt(cfg.Version, 10)
 	}
 
 	if len(s.registry.All()) == 0 {
 		resp.Checks["providers"] = "no provider adapters registered"
-		resp.Status = "unavailable"
+		blocked = true
 	} else {
 		resp.Checks["providers"] = "ok"
 	}
 
 	if s.ready != nil && !s.ready() {
 		resp.Checks["lifecycle"] = "draining"
-		resp.Status = "unavailable"
+		blocked = true
 	}
 
-	status := http.StatusOK
-	if resp.Status != "ok" {
-		status = http.StatusServiceUnavailable
+	if blocked {
+		resp.Status = degrade.StatusUnavailable
+		writeJSON(w, r, http.StatusServiceUnavailable, resp)
+		return
 	}
-	writeJSON(w, r, status, resp)
+	writeJSON(w, r, http.StatusOK, resp)
 }
 
 // handleModels implements capability discovery (05 §4.3).

@@ -65,6 +65,7 @@ func serveWith(t *testing.T, baseURL string, cand config.Candidate) *httptest.Se
 		nil, // telemetry disabled
 		nil, // cache disabled: a hit would mask which provider answered
 		nil, // limiter disabled: LimiterStage is a pass-through
+		nil, // degradation ladder: none wired in tests
 		func() bool { return true },
 	)
 	ts := httptest.NewServer(srv.Handler())

@@ -262,19 +262,41 @@ func Defaults() Config {
 	}
 }
 
+// Parse decodes and validates configuration bytes, layering them over Defaults.
+//
+// It exists separately from Load because the reloader must distinguish two
+// failures that Load collapses into one opaque error:
+//
+//   - "cannot READ the source" — an unreachable config store. That is a
+//     staleness condition (04 §9.2): keep serving last-known-good, record a
+//     degradation, retry. It self-heals.
+//   - "read it, but it is INVALID" — an operator typo. That is reject-and-keep
+//     (04 §6.1): the previous snapshot is retained and a human must fix it.
+//
+// Treating the second as the first would keep silently serving stale policy
+// while a broken config sat unnoticed in the store; treating the first as the
+// second would alarm on a transient blip. The reloader needs the distinction,
+// so the seam is here rather than duplicated there.
+func Parse(raw []byte) (Config, error) {
+	cfg := Defaults()
+	if err := yaml.Unmarshal(raw, &cfg); err != nil {
+		return Config{}, fmt.Errorf("parse config: %w", err)
+	}
+	if err := cfg.Validate(); err != nil {
+		return Config{}, fmt.Errorf("invalid config: %w", err)
+	}
+	return cfg, nil
+}
+
 // Load reads and validates a configuration file, layering it over Defaults.
 func Load(path string) (Config, error) {
-	cfg := Defaults()
-
 	raw, err := os.ReadFile(path)
 	if err != nil {
 		return Config{}, fmt.Errorf("read config %s: %w", path, err)
 	}
-	if err := yaml.Unmarshal(raw, &cfg); err != nil {
-		return Config{}, fmt.Errorf("parse config %s: %w", path, err)
-	}
-	if err := cfg.Validate(); err != nil {
-		return Config{}, fmt.Errorf("invalid config %s: %w", path, err)
+	cfg, err := Parse(raw)
+	if err != nil {
+		return Config{}, fmt.Errorf("%s: %w", path, err)
 	}
 	return cfg, nil
 }

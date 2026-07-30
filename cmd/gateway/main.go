@@ -16,6 +16,8 @@ import (
 	"github.com/PrasanBora/llm-inference-gateway/internal/auth"
 	"github.com/PrasanBora/llm-inference-gateway/internal/cache"
 	"github.com/PrasanBora/llm-inference-gateway/internal/config"
+	"github.com/PrasanBora/llm-inference-gateway/internal/config/watch"
+	"github.com/PrasanBora/llm-inference-gateway/internal/degrade"
 	"github.com/PrasanBora/llm-inference-gateway/internal/ingress"
 	"github.com/PrasanBora/llm-inference-gateway/internal/limiter"
 	"github.com/PrasanBora/llm-inference-gateway/internal/obs"
@@ -36,15 +38,51 @@ func main() {
 
 func run() error {
 	configPath := flag.String("config", "config/gateway.yaml", "path to the configuration file")
+	// Reload cadence and the LKG path are FLAGS, not config fields, on purpose:
+	// a hot-reloadable `interval: 100h` would disable the very mechanism that
+	// would fix it, and an LKG path read from the config it protects is
+	// circular.
+	reloadInterval := flag.Duration("reload-interval", 15*time.Second,
+		"how often to re-read the configuration source")
+	lkgPath := flag.String("lkg-path", "",
+		"path to persist the last-known-good configuration (empty disables persistence)")
 	flag.Parse()
 
-	cfg, err := config.Load(*configPath)
+	rootCtx := context.Background()
+
+	// The degradation ladder (04 §9) is constructed before anything that can
+	// degrade, so every subsystem reports into one health view.
+	health := degrade.NewHealth(degrade.NewLadder(), nil)
+
+	bootLog := obs.NewLogger("info")
+	reloader, err := watch.New(watch.NewFileSource(*configPath), watch.Options{
+		Settings: watch.Settings{Interval: *reloadInterval, LKGPath: *lkgPath},
+		Health:   health,
+		Log:      bootLog,
+	})
 	if err != nil {
 		return err
 	}
 
+	// Prime before any reader. Per ADR-0017 the preference order is
+	// source -> persisted last-known-good -> neither, and only the third case
+	// leaves us with no snapshot at all.
+	snap, err := reloader.Prime(rootCtx)
+	if err != nil {
+		// Rung 3: no config and no proof we ever had one. ADR-0017 chooses to
+		// START and stay UNREADY rather than exit — exiting crash-loops and
+		// never self-heals, while an unready instance recovers by itself the
+		// moment the config store returns. Readiness gating, not process death,
+		// is what keeps traffic off an unconfigured instance.
+		//
+		// Serving requires a snapshot, so today that means we cannot proceed;
+		// the retry-while-unready loop is the remaining half of ADR-0017 and is
+		// noted in TODO. Failing here is the conservative interim behaviour.
+		return fmt.Errorf("no configuration available at startup and no last-known-good: %w", err)
+	}
+
+	cfg := *snap.Load()
 	log := obs.NewLogger(cfg.Telemetry.LogLevel)
-	snap := config.NewSnapshot(cfg)
 
 	registry, err := buildRegistry(cfg)
 	if err != nil {
@@ -52,8 +90,6 @@ func run() error {
 	}
 
 	authn := auth.NewAuthenticator(auth.NewStaticStore(buildKeyRecords(cfg)))
-
-	rootCtx := context.Background()
 
 	// Telemetry starts before the listener so the first request is instrumented.
 	// An error here is a CONFIGURATION fault only — a dead or unreachable
@@ -91,7 +127,7 @@ func run() error {
 	// must fail readiness so the load balancer stops sending it new work, while
 	// staying live long enough to finish in-flight streams (04 §9, Phase 7).
 	var draining atomic.Bool
-	srv := ingress.NewServer(snap, registry, authn, log, tel, cch, lim, func() bool { return !draining.Load() })
+	srv := ingress.NewServer(snap, registry, authn, log, tel, cch, lim, health, func() bool { return !draining.Load() })
 
 	httpServer := &http.Server{
 		Addr:    cfg.Server.Addr,
@@ -108,6 +144,10 @@ func run() error {
 
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
+
+	// Watch for configuration changes. Cancelling ctx ends the loop, so no
+	// separate stop call is needed.
+	go reloader.Run(ctx)
 
 	errCh := make(chan error, 1)
 	go func() {

@@ -66,6 +66,7 @@ func serveLimited(t *testing.T, pol limiter.Policy) (*httptest.Server, *mockprov
 		nil, // telemetry disabled
 		nil, // cache disabled: a hit would skip the provider and distort the test
 		lim,
+		nil, // degradation ladder: none wired in tests
 		func() bool { return true },
 	)
 	ts := httptest.NewServer(srv.Handler())
