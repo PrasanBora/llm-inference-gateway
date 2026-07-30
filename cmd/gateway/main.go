@@ -20,6 +20,8 @@ import (
 	"github.com/PrasanBora/llm-inference-gateway/internal/obs"
 	"github.com/PrasanBora/llm-inference-gateway/internal/provider"
 	"github.com/PrasanBora/llm-inference-gateway/internal/provider/anthropic"
+	"github.com/PrasanBora/llm-inference-gateway/internal/provider/gemini"
+	"github.com/PrasanBora/llm-inference-gateway/internal/provider/openai"
 
 	"github.com/redis/go-redis/v9"
 )
@@ -170,6 +172,32 @@ func buildRegistry(cfg config.Config) (*provider.Registry, error) {
 				opts = append(opts, anthropic.WithBaseURL(p.BaseURL))
 			}
 			adapters = append(adapters, anthropic.New(opts...))
+
+		case openai.ProviderName:
+			key := p.ResolveAPIKey()
+			if key == "" && p.BaseURL == "" {
+				return nil, fmt.Errorf(
+					"provider %q: no credential found in env %q and no base_url override set",
+					name, p.APIKeyEnv)
+			}
+			opts := []openai.Option{openai.WithAPIKey(key)}
+			if p.BaseURL != "" {
+				opts = append(opts, openai.WithBaseURL(p.BaseURL))
+			}
+			adapters = append(adapters, openai.New(opts...))
+
+		case gemini.ProviderName:
+			key := p.ResolveAPIKey()
+			if key == "" && p.BaseURL == "" {
+				return nil, fmt.Errorf(
+					"provider %q: no credential found in env %q and no base_url override set",
+					name, p.APIKeyEnv)
+			}
+			opts := []gemini.Option{gemini.WithAPIKey(key)}
+			if p.BaseURL != "" {
+				opts = append(opts, gemini.WithBaseURL(p.BaseURL))
+			}
+			adapters = append(adapters, gemini.New(opts...))
 
 		default:
 			return nil, fmt.Errorf("provider %q has unknown type %q", name, p.Type)

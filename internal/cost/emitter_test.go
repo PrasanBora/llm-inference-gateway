@@ -144,6 +144,14 @@ func TestEmitterFlushesByBatchSizeAndByInterval(t *testing.T) {
 	e.Emit(Record{RecordID: "lonely"})
 	waitFor(t, func() bool { return sink.Len() == 5 }, "the flush interval to fire")
 
+	// Wait on the COUNTER, not just the sink. The emitter writes to the sink and
+	// then increments Flushed, so those two are observably out of order for a
+	// moment; asserting the counter the instant sink.Len() reaches 5 reads that
+	// intermediate state and fails intermittently. The ordering is inherent —
+	// you cannot count a flush before performing it — so it is the test that has
+	// to wait, not the emitter that has to change.
+	waitFor(t, func() bool { return e.Stats().Flushed == 5 }, "the flush counter to settle")
+
 	if got := e.Stats().Flushed; got != 5 {
 		t.Errorf("Stats.Flushed = %d, want 5", got)
 	}

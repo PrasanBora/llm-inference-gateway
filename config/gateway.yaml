@@ -27,6 +27,23 @@ providers:
     #   base_url: http://localhost:9090
     # With base_url set, api_key_env may be unset.
 
+  # OpenAI and Gemini adapters are implemented and registered. They are
+  # commented out rather than enabled because startup FAILS FAST on a provider
+  # with neither a credential nor a base_url override — surfacing the
+  # misconfiguration at boot beats an opaque upstream 401 on every request. To
+  # enable one, uncomment it and export the named variable.
+  #
+  # base_url, where set, is always the API ROOT. Each adapter appends its own
+  # pinned version path, so a single mock base_url serves all three.
+  #
+  # openai:
+  #   type: openai
+  #   api_key_env: OPENAI_API_KEY
+  #
+  # gemini:
+  #   type: gemini
+  #   api_key_env: GEMINI_API_KEY
+
 # Logical model -> ordered candidate list (ADR-0008).
 #
 # This indirection is the migration-as-config mechanism: callers target
