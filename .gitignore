@@ -1,0 +1,23 @@
+# Build output
+/bin/
+/dist/
+*.exe
+
+# Test and profiling artifacts
+*.test
+*.out
+coverage.*
+cpu.prof
+mem.prof
+
+# Local environment — never commit provider credentials (14-security §6)
+.env
+.env.*
+!.env.example
+config/local.*
+
+# Editor / OS
+.DS_Store
+.idea/
+.vscode/
+*.swp

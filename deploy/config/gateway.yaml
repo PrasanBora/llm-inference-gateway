@@ -1,0 +1,61 @@
+# Gateway configuration for the docker-compose dev environment.
+#
+# Differs from config/gateway.yaml in exactly one way: the provider points at
+# the mock provider container instead of a real endpoint, so the whole stack
+# runs offline with no credential.
+
+version: 1
+
+server:
+  addr: ":8080"
+  max_request_bytes: 4194304
+  request_timeout: 60s
+  shutdown_grace: 30s
+  stream_timeouts:
+    time_to_first_token: 30s
+    inter_token_idle: 30s
+    total_duration: 10m
+
+providers:
+  anthropic:
+    type: anthropic
+    base_url: http://mockprovider:9090
+    # No api_key_env: the mock does not authenticate. This is the only
+    # configuration in which a missing credential is legitimate.
+
+models:
+  chat-default:
+    description: General-purpose chat; balanced cost and quality.
+    candidates:
+      - provider: anthropic
+        model: claude-sonnet-5
+
+  chat-quality:
+    description: Highest-capability tier for demanding reasoning.
+    candidates:
+      - provider: anthropic
+        model: claude-opus-5
+
+  chat-fast:
+    description: Lowest-latency, lowest-cost tier for simple tasks.
+    candidates:
+      - provider: anthropic
+        model: claude-haiku-4-5
+
+auth:
+  keys:
+    # Bearer token "glw_local_dev_key" — grants access to nothing but this
+    # local stack.
+    - key_id: local-dev
+      key_hash: 1a183c2552fb6bdf85b058dae8cd87621bcd05e63ab74349125aaa63b3e2c438
+      team: platform
+      product: local-dev
+      environment: development
+      scopes:
+        - models:read
+        - chat:write
+      policy_ref: default
+
+telemetry:
+  log_level: debug
+  log_prompts: false

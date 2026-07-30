@@ -1,0 +1,103 @@
+name: CI
+
+on:
+  push:
+    branches: [main, master]
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  GO_VERSION: "1.26"
+
+jobs:
+  build:
+    name: Build, vet, test
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version: ${{ env.GO_VERSION }}
+          cache: true
+
+      - name: Verify modules are tidy
+        run: |
+          go mod tidy
+          git diff --exit-code go.mod go.sum
+
+      - name: Verify formatting
+        run: |
+          unformatted=$(gofmt -l .)
+          if [ -n "$unformatted" ]; then
+            echo "The following files are not gofmt'd:"
+            echo "$unformatted"
+            exit 1
+          fi
+
+      - name: Build
+        run: go build ./...
+
+      - name: Vet
+        run: go vet ./...
+
+      # The race detector is not optional for this project. ADR-0015 accepts
+      # goroutine leaks and data races as the characteristic hazard of the
+      # chosen execution model, and the streaming pump is concurrent by
+      # construction — an unraced test suite would not exercise the risk.
+      - name: Test (race detector)
+        run: go test -race -count=1 -coverprofile=coverage.out ./...
+
+      - name: Coverage summary
+        run: go tool cover -func=coverage.out | tail -1
+
+  lint:
+    name: Lint
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version: ${{ env.GO_VERSION }}
+          cache: true
+      - uses: golangci/golangci-lint-action@v6
+        with:
+          version: latest
+
+  secrets:
+    name: Credential hygiene
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      # Phase 1 gate: "Provider API keys are never present in logs, traces, or
+      # error bodies (automated check)". This is the static half — a committed
+      # credential. The runtime half is covered by the redaction tests in
+      # internal/obs.
+      - name: Scan for committed credentials
+        run: |
+          set -euo pipefail
+          patterns='sk-ant-[A-Za-z0-9_-]{20,}|sk-[A-Za-z0-9]{32,}|AKIA[0-9A-Z]{16}|ghp_[A-Za-z0-9]{36}'
+          if grep -rInE "$patterns" \
+              --exclude-dir=.git \
+              --exclude-dir=vendor \
+              . ; then
+            echo "::error::A credential-shaped string is committed to the repository."
+            exit 1
+          fi
+          echo "No credential-shaped strings found."
+
+      - name: Reject api_key literals in config
+        run: |
+          set -euo pipefail
+          if grep -rInE '^\s*api_key\s*:' config/ 2>/dev/null; then
+            echo "::error::config/ must reference credentials via api_key_env, never inline (ADR-0009)."
+            exit 1
+          fi
+          echo "Config references credentials indirectly."

@@ -1,0 +1,77 @@
+# LLM Inference Gateway — local development configuration.
+#
+# This file is version-controlled and therefore MUST NOT contain credentials.
+# Provider keys are referenced indirectly through `api_key_env` and resolved
+# from the process environment (ADR-0009, 14-security §6). API keys are stored
+# as SHA-256 hashes so this file cannot be replayed as a credential.
+
+# Monotonic snapshot version, stamped onto every telemetry record so
+# "was this decided under stale policy?" is answerable (04-system-design §6).
+version: 1
+
+server:
+  addr: ":8080"
+  max_request_bytes: 4194304        # 4 MiB
+  request_timeout: 60s              # absolute deadline for a unary request (ADR-0012)
+  shutdown_grace: 30s
+  stream_timeouts:                  # three distinct deadlines (10-streaming §9)
+    time_to_first_token: 30s        # provider never starts
+    inter_token_idle: 30s           # provider stalls mid-generation
+    total_duration: 10m             # generation runs unboundedly long
+
+providers:
+  anthropic:
+    type: anthropic
+    api_key_env: ANTHROPIC_API_KEY
+    # Point at the mock provider for offline development:
+    #   base_url: http://localhost:9090
+    # With base_url set, api_key_env may be unset.
+
+# Logical model -> ordered candidate list (ADR-0008).
+#
+# This indirection is the migration-as-config mechanism: callers target
+# "chat-default" forever, and which concrete model answers is data. Reordering
+# these candidates is a provider migration with zero caller-code change.
+models:
+  chat-default:
+    description: General-purpose chat; balanced cost and quality.
+    candidates:
+      - provider: anthropic
+        model: claude-sonnet-5
+
+  chat-quality:
+    description: Highest-capability tier for demanding reasoning.
+    candidates:
+      - provider: anthropic
+        model: claude-opus-5
+
+  chat-fast:
+    description: Lowest-latency, lowest-cost tier for simple tasks.
+    candidates:
+      - provider: anthropic
+        model: claude-haiku-4-5
+
+auth:
+  # Local development credentials only. Production resolves keys from the
+  # control plane with rotation and revocation (14-security §6); a static list
+  # supports neither.
+  #
+  # key_hash is the hex SHA-256 of the bearer token. The token below is
+  # "glw_local_dev_key" — safe to publish because it grants access to nothing
+  # but a local gateway.
+  keys:
+    - key_id: local-dev
+      key_hash: 1a183c2552fb6bdf85b058dae8cd87621bcd05e63ab74349125aaa63b3e2c438
+      team: platform
+      product: local-dev
+      environment: development
+      scopes:
+        - models:read
+        - chat:write
+      policy_ref: default
+
+telemetry:
+  log_level: info
+  # Prompt and completion logging is opt-in and governed (13 §6, 14 §7).
+  # Leaving this false is the default posture, not an oversight.
+  log_prompts: false

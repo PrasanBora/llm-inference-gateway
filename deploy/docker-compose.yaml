@@ -1,0 +1,78 @@
+# Local development environment (TODO Phase 0).
+#
+# Brings up the gateway against a deterministic mock provider plus the
+# dependencies later phases need, so those phases start against real
+# infrastructure rather than retrofitting it:
+#
+#   redis     — shared counters and exact cache (ADR-0005; Phases 4 and 5)
+#   qdrant    — vector index for the semantic cache (07-cache-design; Phase 5)
+#   otel      — telemetry collector (ADR-0010; instrumented from Phase 1)
+#
+# Everything here is offline-capable: no real provider credential is required,
+# because the gateway points at the mock provider.
+
+name: llm-inference-gateway
+
+services:
+  gateway:
+    build:
+      context: ..
+      dockerfile: deploy/Dockerfile
+      args:
+        TARGET: gateway
+    command: ["-config", "/etc/gateway/gateway.yaml"]
+    ports:
+      - "8080:8080"
+    volumes:
+      - ./config:/etc/gateway:ro
+    environment:
+      # No provider credential is set: the dev config points at the mock
+      # provider via base_url, which is the whole point of the mock.
+      OTEL_EXPORTER_OTLP_ENDPOINT: http://otel:4317
+    depends_on:
+      mockprovider:
+        condition: service_started
+      redis:
+        condition: service_healthy
+    healthcheck:
+      # The gateway image is `scratch` — no shell, no curl. The binary itself
+      # is the only executable available, so readiness is checked from the
+      # outside by depends_on rather than with an in-container probe.
+      disable: true
+
+  mockprovider:
+    build:
+      context: ..
+      dockerfile: deploy/Dockerfile
+      args:
+        TARGET: mockprovider
+    command: ["-addr", ":9090", "-chunk-delay", "40ms"]
+    ports:
+      - "9090:9090"
+
+  redis:
+    image: redis:7-alpine
+    command: ["redis-server", "--appendonly", "no", "--save", ""]
+    ports:
+      - "6379:6379"
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 2s
+      timeout: 3s
+      retries: 15
+
+  qdrant:
+    image: qdrant/qdrant:latest
+    ports:
+      - "6333:6333"
+    environment:
+      QDRANT__SERVICE__GRPC_PORT: "6334"
+
+  otel:
+    image: otel/opentelemetry-collector-contrib:latest
+    command: ["--config", "/etc/otel/config.yaml"]
+    volumes:
+      - ./otel-collector.yaml:/etc/otel/config.yaml:ro
+    ports:
+      - "4317:4317"   # OTLP gRPC
+      - "4318:4318"   # OTLP HTTP

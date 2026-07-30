@@ -1,0 +1,90 @@
+# golangci-lint configuration.
+#
+# The linter set is chosen against this project's specific hazards, not as a
+# generic "enable everything". ADR-0015 names goroutine leaks and unchecked
+# cancellation as the characteristic bugs of the Go execution model, so the
+# context and concurrency linters carry the most weight here.
+
+version: "2"
+
+linters:
+  enable:
+    # Correctness
+    - errcheck        # unchecked errors — an ignored Close() is a leaked stream
+    - govet
+    - staticcheck
+    - ineffassign
+    - unused
+
+    # Concurrency and cancellation — ADR-0015's named hazards
+    - contextcheck    # functions that should accept a context but don't
+    - noctx           # HTTP requests made without a context defeat cancellation
+    - bodyclose       # an unclosed response body holds an upstream connection
+
+    # Error handling discipline
+    - errorlint       # correct use of errors.Is / errors.As over == and casts
+    - wrapcheck       # errors crossing a package boundary must be wrapped
+
+    # Style and readability
+    - revive
+    - misspell
+    - unconvert
+    - goconst
+    - gocritic
+
+    # Security
+    - gosec
+
+  settings:
+    errcheck:
+      check-type-assertions: true
+      check-blank: false
+
+    wrapcheck:
+      ignore-package-globs:
+        - github.com/PrasanBora/llm-inference-gateway/*
+
+    gosec:
+      excludes:
+        # G104 duplicates errcheck.
+        - G104
+
+    revive:
+      rules:
+        - name: exported
+          disabled: false
+        - name: package-comments
+          disabled: false
+
+    gocritic:
+      enabled-tags:
+        - diagnostic
+        - performance
+
+  exclusions:
+    rules:
+      # Test files may take shortcuts that production code may not.
+      - path: _test\.go
+        linters:
+          - errcheck
+          - gosec
+          - goconst
+          - wrapcheck
+      # The mock provider deliberately ignores write errors on a torn
+      # connection; that is the condition under test, not a defect.
+      - path: test/mockprovider/
+        linters:
+          - errcheck
+          - gosec
+
+formatters:
+  enable:
+    - gofmt
+    - goimports
+  settings:
+    goimports:
+      local-prefixes:
+        - github.com/PrasanBora/llm-inference-gateway
+
+run:
+  timeout: 5m
