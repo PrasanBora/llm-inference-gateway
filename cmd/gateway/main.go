@@ -14,11 +14,14 @@ import (
 	"time"
 
 	"github.com/PrasanBora/llm-inference-gateway/internal/auth"
+	"github.com/PrasanBora/llm-inference-gateway/internal/cache"
 	"github.com/PrasanBora/llm-inference-gateway/internal/config"
 	"github.com/PrasanBora/llm-inference-gateway/internal/ingress"
 	"github.com/PrasanBora/llm-inference-gateway/internal/obs"
 	"github.com/PrasanBora/llm-inference-gateway/internal/provider"
 	"github.com/PrasanBora/llm-inference-gateway/internal/provider/anthropic"
+
+	"github.com/redis/go-redis/v9"
 )
 
 func main() {
@@ -71,11 +74,16 @@ func run() error {
 		return fmt.Errorf("start telemetry: %w", err)
 	}
 
+	cch, err := buildCache(cfg)
+	if err != nil {
+		return err
+	}
+
 	// draining gates readiness during graceful shutdown. A draining instance
 	// must fail readiness so the load balancer stops sending it new work, while
 	// staying live long enough to finish in-flight streams (04 §9, Phase 7).
 	var draining atomic.Bool
-	srv := ingress.NewServer(snap, registry, authn, log, tel, func() bool { return !draining.Load() })
+	srv := ingress.NewServer(snap, registry, authn, log, tel, cch, func() bool { return !draining.Load() })
 
 	httpServer := &http.Server{
 		Addr:    cfg.Server.Addr,
@@ -190,4 +198,47 @@ func buildKeyRecords(cfg config.Config) []auth.KeyRecord {
 		})
 	}
 	return out
+}
+
+// buildCache constructs the exact-match cache (07-cache-design).
+//
+// Returning a nil cache is a supported outcome, not an error: CacheStage treats
+// nil as a pass-through, which is what makes the tier removable per 04 §2.5.
+func buildCache(cfg config.Config) (*cache.Cache, error) {
+	if !cfg.Cache.Enabled {
+		return nil, nil
+	}
+
+	policy := cache.Policy{
+		Enabled:             true,
+		SemanticsVersion:    cfg.Cache.SemanticsVersion,
+		DefaultTTL:          cfg.Cache.DefaultTTL,
+		MaxTTL:              cfg.Cache.MaxTTL,
+		MaxEntryBytes:       cfg.Cache.MaxEntryBytes,
+		ReadOnlyTools:       cfg.Cache.ReadOnlyTools,
+		KeyedMetadataFields: cfg.Cache.KeyedMetadataFields,
+		KeyIncludeUser:      cfg.Cache.KeyIncludeUser,
+	}
+
+	var store cache.Store
+	if len(cfg.Cache.Redis.Addrs) == 0 {
+		// In-process store. Correct for local development; per-instance in a
+		// fleet, so hit rate degrades with instance count and nothing is shared.
+		store = cache.NewMemoryStore()
+	} else {
+		store = cache.NewRedisStore(redis.NewUniversalClient(&redis.UniversalOptions{
+			Addrs:    cfg.Cache.Redis.Addrs,
+			Password: os.Getenv(cfg.Cache.Redis.PasswordEnv),
+			DB:       cfg.Cache.Redis.DB,
+		}))
+	}
+
+	opts := []cache.Option{}
+	if cfg.Cache.LookupTimeout > 0 {
+		opts = append(opts, cache.WithLookupTimeout(cfg.Cache.LookupTimeout))
+	}
+	if cfg.Cache.WriteTimeout > 0 {
+		opts = append(opts, cache.WithWriteTimeout(cfg.Cache.WriteTimeout))
+	}
+	return cache.New(store, policy, opts...), nil
 }

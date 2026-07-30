@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/PrasanBora/llm-inference-gateway/internal/auth"
+	"github.com/PrasanBora/llm-inference-gateway/internal/cache"
 	"github.com/PrasanBora/llm-inference-gateway/internal/canonical"
 	"github.com/PrasanBora/llm-inference-gateway/internal/config"
 	"github.com/PrasanBora/llm-inference-gateway/internal/gateway"
@@ -33,6 +34,7 @@ type Server struct {
 	authn    *auth.Authenticator
 	log      *slog.Logger
 	tel      *obs.Telemetry
+	cache    *cache.Cache
 	pipeline *gateway.Pipeline
 
 	// ready gates /health/ready. Liveness and readiness are distinct: a live
@@ -52,6 +54,7 @@ func NewServer(
 	authn *auth.Authenticator,
 	log *slog.Logger,
 	tel *obs.Telemetry,
+	cch *cache.Cache,
 	ready func() bool,
 ) *Server {
 	if tel == nil {
@@ -63,9 +66,17 @@ func NewServer(
 		authn:    authn,
 		log:      log,
 		tel:      tel,
+		cache:    cch,
 		ready:    ready,
+
+		// Stage order is the pipeline of 04 §2.1. The cache sits between
+		// normalization and routing: it needs the canonical form to derive a
+		// key, and it must run before routing so a hit skips the routing
+		// decision and the provider call entirely. A nil cache makes CacheStage
+		// a pass-through, which is the removability property 04 §2.5 requires.
 		pipeline: gateway.NewPipeline(
 			gateway.NormalizeStage(),
+			gateway.CacheStage(cch, snap),
 			gateway.RoutingStage(snap, registry),
 			gateway.ProviderStage(registry),
 		),
@@ -406,6 +417,13 @@ func (s *Server) writeUnary(ctx context.Context, w http.ResponseWriter, r *http.
 	)
 
 	writeJSON(w, r, http.StatusOK, c.Response)
+
+	// Write-behind, strictly AFTER the caller is served: 04 §2.8 keeps the
+	// cache write off the client's critical path, and WriteBehind detaches from
+	// the request context so the write survives the request completing.
+	if wb, ok := c.CacheWriteback.(*cache.Writeback); ok && wb != nil && s.cache != nil {
+		s.cache.WriteBehind(context.WithoutCancel(ctx), wb, c.Response, c.Response.Gateway.ServedBy)
+	}
 }
 
 func (s *Server) writeStream(
@@ -431,7 +449,20 @@ func (s *Server) writeStream(
 	}
 
 	meta := c.GatewayMeta(time.Now())
-	res := pumpStream(ctx, sw, c.StreamHandle, c, cfg.Server.StreamTimeouts, meta.ServedBy)
+
+	// Tee the stream into the cache on the way past. The capture IS a
+	// provider.Stream, so the pump is unchanged: it accumulates as the pump
+	// drives it, writes back only on a terminal `done`, and discards on error
+	// or on a Close that arrives first — which is exactly the cancellation
+	// signal, since the pump's Close is unconditional and deferred.
+	stream := c.StreamHandle
+	if wb, ok := c.CacheWriteback.(*cache.Writeback); ok && wb != nil && s.cache != nil {
+		stream = cache.NewStreamCapture(
+			context.WithoutCancel(ctx), stream, s.cache, wb, meta.ServedBy,
+			c.Canonical.Model.Logical)
+	}
+
+	res := pumpStream(ctx, sw, stream, c, cfg.Server.StreamTimeouts, meta.ServedBy)
 
 	// A stream's outcome is only known once the pump finishes, so its terminal
 	// telemetry is recorded here rather than before the first byte.

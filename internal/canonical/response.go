@@ -125,8 +125,15 @@ type CacheOutcome struct {
 
 // Attempt is one upstream try. Length > 1 means failover occurred (11-failover §10).
 type Attempt struct {
-	Provider   string `json:"provider"`
-	Model      string `json:"model"`
+	Provider string `json:"provider"`
+	Model    string `json:"model"`
+
+	// Region records where this attempt was served from. It is not decoration:
+	// data residency is enforced via routing (14 §7), so which region actually
+	// answered is the auditable fact that enforcement rests on — and with
+	// cross-region failover (11 §9) it can differ per attempt.
+	Region string `json:"region,omitempty"`
+
 	Outcome    string `json:"outcome"` // success | failed
 	ErrorClass string `json:"error_class,omitempty"`
 	LatencyMS  int64  `json:"latency_ms"`

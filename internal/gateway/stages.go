@@ -2,8 +2,12 @@ package gateway
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"fmt"
 	"time"
 
+	"github.com/PrasanBora/llm-inference-gateway/internal/cache"
 	"github.com/PrasanBora/llm-inference-gateway/internal/canonical"
 	"github.com/PrasanBora/llm-inference-gateway/internal/config"
 	"github.com/PrasanBora/llm-inference-gateway/internal/provider"
@@ -140,6 +144,88 @@ func dedupe(in []canonical.Capability) []canonical.Capability {
 	return out
 }
 
+// CacheStage looks the request up before routing (04 §2.5, 07-cache-design).
+//
+// # Why it can never fail a request
+//
+// The cache is a PURE ACCELERATOR and always fails open. An unreachable store,
+// a timeout, or a corrupt entry is a MISS, never an error — which is why
+// cache.Lookup returns no error at all rather than one this stage might be
+// tempted to propagate. A cache subsystem that could take down traffic would
+// trade away the reliability it exists to buy cost reduction with.
+//
+// On a miss this stage leaves ctx untouched except for the recorded outcome, so
+// routing sees exactly what it would see with the stage deleted. That is the
+// removability property 04 §2.5 requires.
+func CacheStage(c *cache.Cache, snap *config.Snapshot) Stage {
+	return StageFunc{StageName: StageCache, Fn: func(ctx context.Context, gc *Ctx) error {
+		if c == nil {
+			return nil
+		}
+
+		cfg := snap.Load()
+
+		res := c.Lookup(ctx, cache.LookupRequest{
+			Principal: gc.Principal,
+			Request:   gc.Canonical,
+			// The model version fingerprints the candidate set behind the
+			// logical model at this config version. A candidate change must
+			// invalidate entries, or a rollback would serve answers from the
+			// model it rolled back from (07 §8.2).
+			ModelVersion: modelVersionFingerprint(cfg, gc.Canonical.Model.Logical),
+		})
+
+		gc.Cache = res.Outcome
+		gc.CacheWriteback = res.Writeback
+
+		if !res.Hit() {
+			return nil
+		}
+
+		// A hit is indistinguishable to the caller except for lower latency and
+		// the cache telemetry attribute. The originating model is carried
+		// explicitly because there is no attempt to derive it from.
+		if res.Entry != nil {
+			gc.ServedByOverride = res.Entry.ServedBy
+		}
+
+		if gc.Stream {
+			// Replay as a STREAM. A caller that asked for a stream gets one,
+			// even though the cached artifact is a complete response — 07 §7
+			// and 10 §8 make that the difference between a transparent cache
+			// and one the caller can detect.
+			gc.StreamHandle = cache.NewReplayStream(ctx, res.Entry, cache.ReplayOptions{})
+		} else {
+			gc.Response = res.Response
+		}
+
+		// Short-circuit straight to egress, skipping routing and the provider
+		// call entirely — the whole point of the tier.
+		return ShortCircuit("cache hit")
+	}}
+}
+
+// modelVersionFingerprint derives a stable identity for the candidate set behind
+// a logical model, so a routing-config change invalidates cached answers that
+// the new configuration would not have produced.
+func modelVersionFingerprint(cfg *config.Config, logical string) string {
+	m, ok := cfg.Models[logical]
+	if !ok {
+		return ""
+	}
+	h := sha256.New()
+	fmt.Fprintf(h, "%d\x00", cfg.Version)
+	for _, cand := range m.Candidates {
+		// Length-framed, so that provider "a" + model "b" cannot collide with
+		// provider "ab" + empty model.
+		fmt.Fprintf(h, "%d:%s\x00%d:%s\x00%d:%s\x00",
+			len(cand.Provider), cand.Provider,
+			len(cand.Model), cand.Model,
+			len(cand.Region), cand.Region)
+	}
+	return hex.EncodeToString(h.Sum(nil)[:16])
+}
+
 // ProviderStage executes the routing plan (04 §2.7).
 //
 // # Phase scope
@@ -188,6 +274,7 @@ func ProviderStage(reg *provider.Registry) Stage {
 			c.RecordAttempt(canonical.Attempt{
 				Provider:  cand.Provider,
 				Model:     cand.Model,
+				Region:    cand.Region,
 				Outcome:   "success",
 				LatencyMS: time.Since(start).Milliseconds(),
 			})
@@ -204,6 +291,7 @@ func ProviderStage(reg *provider.Registry) Stage {
 		c.RecordAttempt(canonical.Attempt{
 			Provider:  cand.Provider,
 			Model:     cand.Model,
+			Region:    cand.Region,
 			Outcome:   "success",
 			LatencyMS: time.Since(start).Milliseconds(),
 		})
@@ -217,6 +305,7 @@ func failedAttempt(cand Candidate, start time.Time, err error) canonical.Attempt
 	return canonical.Attempt{
 		Provider:   cand.Provider,
 		Model:      cand.Model,
+		Region:     cand.Region,
 		Outcome:    "failed",
 		ErrorClass: string(ce.Code),
 		LatencyMS:  time.Since(start).Milliseconds(),

@@ -120,6 +120,7 @@ func newHarness(t *testing.T) *harness {
 		log,
 		// nil telemetry -> obs.Disabled(): tests must not need a collector.
 		nil,
+		nil, // cache disabled: measuring the gateway, not the cache
 		func() bool { return true },
 	)
 
@@ -927,6 +928,7 @@ func TestDrainingFailsReadinessButNotLiveness(t *testing.T) {
 		auth.NewAuthenticator(auth.NewStaticStore(nil)),
 		slog.New(slog.NewJSONHandler(io.Discard, nil)),
 		nil,                          // telemetry disabled: tests must not need a collector
+		nil,                          // cache disabled
 		func() bool { return false }, // draining
 	)
 	ts := httptest.NewServer(srv.Handler())
@@ -1055,6 +1057,7 @@ func TestOversizedRequestIsRejectedAtTheDoor(t *testing.T) {
 		}})),
 		slog.New(slog.NewJSONHandler(io.Discard, nil)),
 		nil, // telemetry disabled
+		nil, // cache disabled
 		func() bool { return true },
 	)
 	ts := httptest.NewServer(srv.Handler())

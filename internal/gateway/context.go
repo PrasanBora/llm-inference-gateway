@@ -75,6 +75,26 @@ type Ctx struct {
 	// Cache records the cache stage's outcome.
 	Cache canonical.CacheOutcome
 
+	// ServedByOverride names the concrete backing when it cannot be derived
+	// from Attempts.
+	//
+	// A cache hit is exactly that case: it makes no upstream attempt, so the
+	// scan in GatewayMeta finds nothing — yet 10 §8.2 requires the stream's
+	// `open` event to name the model that ORIGINALLY produced the cached
+	// answer. Fabricating a synthetic Attempt would be worse than leaving it
+	// nil: two entries in Attempts is how failover is detected, so a synthetic
+	// one would report a failover that never happened.
+	ServedByOverride *canonical.ServedBy
+
+	// CacheWriteback carries the write token minted by the cache read.
+	//
+	// The read produces the token deliberately: it pins the key and TTL that
+	// the lookup actually used, so the write path cannot re-derive a key that
+	// differs from the one it missed on. It is nil whenever the response must
+	// not be stored — a deny/readonly directive, an ineligible request, or a
+	// hit (re-writing a hit would renew its TTL past its own staleness bound).
+	CacheWriteback any
+
 	// Accounting carries token and cost state through reserve-then-reconcile
 	// (04 §2.3, ADR-0006).
 	Accounting Accounting
@@ -224,15 +244,22 @@ func (c *Ctx) GatewayMeta(now time.Time) canonical.GatewayMeta {
 		}
 	}
 
-	// ServedBy is the LAST successful attempt — with failover, earlier attempts
-	// failed and did not produce the answer.
-	for i := len(attempts) - 1; i >= 0; i-- {
-		if attempts[i].Outcome == "success" {
-			meta.ServedBy = &canonical.ServedBy{
-				Provider: attempts[i].Provider,
-				Model:    attempts[i].Model,
+	// An explicit override wins over the attempt scan, because a cache hit has
+	// no attempts to scan (see Ctx.ServedByOverride).
+	if c.ServedByOverride != nil {
+		meta.ServedBy = c.ServedByOverride
+	} else {
+		// ServedBy is the LAST successful attempt — with failover, earlier
+		// attempts failed and did not produce the answer.
+		for i := len(attempts) - 1; i >= 0; i-- {
+			if attempts[i].Outcome == "success" {
+				meta.ServedBy = &canonical.ServedBy{
+					Provider: attempts[i].Provider,
+					Model:    attempts[i].Model,
+					Region:   attempts[i].Region,
+				}
+				break
 			}
-			break
 		}
 	}
 

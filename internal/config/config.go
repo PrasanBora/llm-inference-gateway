@@ -29,6 +29,7 @@ type Config struct {
 	Providers map[string]Provider `yaml:"providers"`
 	Models    map[string]Model    `yaml:"models"`
 	Auth      Auth                `yaml:"auth"`
+	Cache     Cache               `yaml:"cache"`
 	Telemetry Telemetry           `yaml:"telemetry"`
 }
 
@@ -95,6 +96,63 @@ type Candidate struct {
 	Provider string `yaml:"provider"`
 	Model    string `yaml:"model"`
 	Region   string `yaml:"region"`
+}
+
+// Cache configures the exact-match cache (07-cache-design).
+type Cache struct {
+	// Enabled is the kill switch. The exact tier is safe enough to default on
+	// (07 §12.1) — unlike the semantic tier, it asserts an identity rather than
+	// a similarity — but a switch that can turn it off without a redeploy is
+	// part of the degradation ladder (04 §9).
+	Enabled bool `yaml:"enabled"`
+
+	// SemanticsVersion participates in every key. Bumping it invalidates the
+	// whole cache globally, which is the escape hatch when a keying bug ships:
+	// entries written under the old semantics can no longer be read.
+	SemanticsVersion string `yaml:"semantics_version"`
+
+	DefaultTTL time.Duration `yaml:"default_ttl"`
+
+	// MaxTTL is a ceiling, not a default. A per-request directive may only
+	// SHORTEN the lifetime (07 §8.1) — letting a caller extend it would let one
+	// tenant pin stale entries for everyone sharing the scope.
+	MaxTTL time.Duration `yaml:"max_ttl"`
+
+	MaxEntryBytes int `yaml:"max_entry_bytes"`
+
+	// LookupTimeout bounds the read (07 §9.4). Exceeding it is a MISS, never an
+	// error — the cache is an accelerator and may never fail a request.
+	LookupTimeout time.Duration `yaml:"lookup_timeout"`
+	WriteTimeout  time.Duration `yaml:"write_timeout"`
+
+	// ReadOnlyTools lists tools an operator certifies as side-effect free.
+	// 07 §6.2 requires this be classified EXPLICITLY, never assumed, so a
+	// request declaring any other tool is ineligible: caching a response that
+	// triggered a side effect would replay the side effect's consequence
+	// without the side effect.
+	ReadOnlyTools []string `yaml:"read_only_tools"`
+
+	// KeyedMetadataFields and KeyIncludeUser promote normally-excluded fields
+	// into the key. Both default off because both partition the cache and can
+	// drive hit rate to zero — 07 §4.2 names this as the over-keying hazard.
+	KeyedMetadataFields []string `yaml:"keyed_metadata_fields"`
+	KeyIncludeUser      bool     `yaml:"key_include_user"`
+
+	Redis CacheRedis `yaml:"redis"`
+}
+
+// CacheRedis configures the shared store backing the cache (ADR-0005).
+type CacheRedis struct {
+	// Addrs empty means use an in-process store. That is correct for local
+	// development and tests, and wrong for a fleet — an in-process cache is
+	// per-instance, so the hit rate falls off with instance count and nothing
+	// is shared. Production sets this.
+	Addrs []string `yaml:"addrs"`
+
+	// PasswordEnv names the environment variable holding the password. The
+	// password itself is never in config (ADR-0009).
+	PasswordEnv string `yaml:"password_env"`
+	DB          int    `yaml:"db"`
 }
 
 // Auth configures credential resolution.
@@ -184,6 +242,15 @@ func Defaults() Config {
 		},
 		Providers: map[string]Provider{},
 		Models:    map[string]Model{},
+		Cache: Cache{
+			Enabled:          true,
+			SemanticsVersion: "1",
+			DefaultTTL:       time.Hour,
+			MaxTTL:           24 * time.Hour,
+			MaxEntryBytes:    1 << 20,
+			LookupTimeout:    50 * time.Millisecond,
+			WriteTimeout:     2 * time.Second,
+		},
 		Telemetry: Telemetry{LogLevel: "info", LogPrompts: false},
 	}
 }

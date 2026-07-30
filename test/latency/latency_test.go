@@ -97,6 +97,7 @@ func newGateway(t testing.TB) (*httptest.Server, *mockprovider.Server) {
 		// instrumentation. 04 §2.9 requires it be free when disabled; the
 		// obs tests assert that separately.
 		nil,
+		nil, // cache disabled: measuring the gateway, not the cache
 		func() bool { return true },
 	)
 
