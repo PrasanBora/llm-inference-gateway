@@ -16,6 +16,11 @@ mem.prof
 !.env.example
 config/local.*
 
+# Agent worktrees. These are full checkouts of the repo created inside it;
+# committing them would nest the repository in itself. Scoped to worktrees/ so
+# an intentional .claude/settings.json can still be tracked.
+.claude/worktrees/
+
 # Editor / OS
 .DS_Store
 .idea/
