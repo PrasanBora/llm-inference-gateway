@@ -66,6 +66,20 @@ type Ctx struct {
 	// than a router re-entry (04 §2.6).
 	Route []Candidate
 
+	// Decision is the router's full output when a routing policy is configured,
+	// and nil when the capability-only path ran.
+	//
+	// It is carried WHOLE rather than reduced to Route, because the plan is only
+	// the part failover consumes. The funnel, the hint dispositions, and the
+	// stale-signal list are what make "why did this request go there?" a lookup
+	// instead of an investigation (08 §10) — and 08 is explicit that those
+	// belong on the SUCCESS path, since the fleet-level questions they answer
+	// are all about requests that succeeded.
+	//
+	// Typed as any so this package does not depend on the routing package's
+	// concrete types, matching how Reservation and LimitSignal are carried.
+	Decision any
+
 	// Attempts is the full history of every provider attempt: the audit trail
 	// for failover and post-hoc debugging.
 	Attempts []canonical.Attempt

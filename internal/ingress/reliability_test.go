@@ -56,25 +56,30 @@ func serveReliable(t *testing.T, cfgRel reliability.Config) (*httptest.Server, *
 
 	exec := reliability.NewExecutor(cfgRel, reliability.NewBreaker(cfgRel.Breaker))
 
-	srv := ingress.NewServer(
-		config.NewSnapshot(cfg),
-		provider.NewRegistry(
+	srv := ingress.New(ingress.Deps{
+		Snapshot: config.NewSnapshot(cfg),
+		Registry: provider.NewRegistry(
 			anthropic.New(anthropic.WithBaseURL(primaryURL.URL)),
 			openai.New(openai.WithBaseURL(secondaryURL.URL)),
 		),
-		auth.NewAuthenticator(auth.NewStaticStore([]auth.KeyRecord{{
+		Auth: auth.NewAuthenticator(auth.NewStaticStore([]auth.KeyRecord{{
 			KeyHash:   devKeyHash,
 			Principal: auth.Principal{Team: "platform", Product: "t", Environment: "prod", KeyID: "k"},
 		}})),
-		slog.New(slog.NewJSONHandler(io.Discard, &slog.HandlerOptions{Level: slog.LevelError})),
-		nil, // telemetry
-		nil, // cache: a hit would skip the provider entirely and void the counts
-		nil, // semantic tier: off
-		nil, // limiter
-		nil, // degradation ladder
+		Log:       slog.New(slog.NewJSONHandler(io.Discard, &slog.HandlerOptions{Level: slog.LevelError})),
+		Telemetry: nil,
+		Cache:// telemetry
+		nil,
+		Semantic:// cache: a hit would skip the provider entirely and void the counts
+		nil,
+		Limiter:// semantic tier: off
+		nil,
+		Health:// limiter
+		nil,
+		Executor:// degradation ladder
 		exec,
-		func() bool { return true },
-	)
+		Ready: func() bool { return true },
+	})
 	ts := httptest.NewServer(srv.Handler())
 	t.Cleanup(ts.Close)
 	return ts, primary, secondary

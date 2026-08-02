@@ -27,6 +27,7 @@ import (
 	"github.com/PrasanBora/llm-inference-gateway/internal/provider/gemini"
 	"github.com/PrasanBora/llm-inference-gateway/internal/provider/openai"
 	"github.com/PrasanBora/llm-inference-gateway/internal/reliability"
+	"github.com/PrasanBora/llm-inference-gateway/internal/routing"
 
 	"github.com/redis/go-redis/v9"
 )
@@ -133,13 +134,37 @@ func run() error {
 	// The reliability executor owns retry, circuit breaking, and the failover
 	// walk. Adapters classify failures; this layer decides what to do about
 	// them, uniformly across providers (06 §4.3).
-	exec := reliability.NewExecutor(cfg.Reliability, reliability.NewBreaker(cfg.Reliability.Breaker))
+	breaker := reliability.NewBreaker(cfg.Reliability.Breaker)
+	exec := reliability.NewExecutor(cfg.Reliability, breaker)
+
+	// The router reads the SAME breaker the executor writes, which is the point:
+	// a target the reliability layer has tripped is a target routing must stop
+	// planning for, and two independent health views would disagree exactly when
+	// it mattered. It reads State rather than Allow — the router is a reader of
+	// health, never a consumer of a half-open probe permit (08 §3.3).
+	router, routeHealth, err := buildRouter(cfg, registry, breaker)
+	if err != nil {
+		return err
+	}
 
 	// draining gates readiness during graceful shutdown. A draining instance
 	// must fail readiness so the load balancer stops sending it new work, while
 	// staying live long enough to finish in-flight streams (04 §9, Phase 7).
 	var draining atomic.Bool
-	srv := ingress.NewServer(snap, registry, authn, log, tel, cch, sem, lim, health, exec, func() bool { return !draining.Load() })
+	srv := ingress.New(ingress.Deps{
+		Snapshot:  snap,
+		Registry:  registry,
+		Auth:      authn,
+		Log:       log,
+		Telemetry: tel,
+		Cache:     cch,
+		Semantic:  sem,
+		Router:    router,
+		Limiter:   lim,
+		Health:    health,
+		Executor:  exec,
+		Ready:     func() bool { return !draining.Load() },
+	})
 
 	httpServer := &http.Server{
 		Addr:    cfg.Server.Addr,
@@ -160,6 +185,19 @@ func run() error {
 	// Watch for configuration changes. Cancelling ctx ends the loop, so no
 	// separate stop call is needed.
 	go reloader.Run(ctx)
+
+	// The router's blended health score is refreshed OUT OF BAND (08 §5): the
+	// walk over the breaker's snapshot happens here on a timer, and the request
+	// path pays one atomic pointer load. Without this loop every score would sit
+	// at 100 forever — the availability-weighted strategy would still route, but
+	// it would be ranking on a constant.
+	//
+	// The open/closed STATE the eligibility filter reads is not affected: that
+	// comes straight from the breaker on every call, because a circuit state one
+	// refresh interval old is describing a different outage.
+	if router != nil && routeHealth != nil {
+		go refreshHealth(ctx, routeHealth, cfg.Routing.Freshness.Health)
+	}
 
 	errCh := make(chan error, 1)
 	go func() {
@@ -369,6 +407,84 @@ func buildLimiter(cfg config.Config) (*limiter.Limiter, error) {
 // an identity, so a false positive returns a confidently wrong answer — ADR-0007
 // makes it opt-in for that reason, and a deployment that has not tuned its
 // threshold against a measured false-positive rate should not have it on.
+// buildRouter compiles the routing policy and binds it to the live signals this
+// process actually has.
+//
+// It returns (nil, nil) when no policy is configured, which RoutingStage reads
+// as "use the capability-only walk". That is what makes the routing block
+// additive: adding one turns intelligent routing ON, and its absence is not an
+// error.
+//
+// Note which signals are wired and which are not. Capabilities come from the
+// registry and health from the breaker — both are in-process and free to read.
+// Latency and budget are deliberately left nil: this process has no latency
+// aggregator and no fast budget view yet, and Signals is explicit that an absent
+// source may only degrade toward keeping traffic flowing. Wiring a stub that
+// returned zero values would be worse than nil, because a zero Budget looks
+// like a measured "not exhausted" reading rather than an absent one.
+func buildRouter(
+	cfg config.Config,
+	registry *provider.Registry,
+	breaker *reliability.Breaker,
+) (*routing.Router, *routing.BreakerHealth, error) {
+	if len(cfg.Routing.LogicalModels) == 0 && len(cfg.Routing.Bundles) == 0 {
+		return nil, nil, nil
+	}
+
+	// The existing models: block seeds the pools, so an alias that has no
+	// routing policy still routes rather than becoming an unknown model.
+	pools := make(map[string][]routing.Candidate, len(cfg.Models))
+	for name, m := range cfg.Models {
+		cands := make([]routing.Candidate, 0, len(m.Candidates))
+		for _, c := range m.Candidates {
+			cands = append(cands, routing.Candidate{
+				Provider: c.Provider, Model: c.Model, Region: c.Region,
+			})
+		}
+		pools[name] = cands
+	}
+
+	compiled, err := routing.Compile(cfg.Routing, routing.CompileOptions{
+		Version: cfg.Version,
+		Caps:    registry,
+		Pools:   pools,
+	})
+	if err != nil {
+		return nil, nil, fmt.Errorf("routing policy: %w", err)
+	}
+
+	health := routing.NewBreakerHealth(breaker)
+	return routing.NewRouter(routing.NewHolder(compiled), routing.Signals{
+		Capabilities: registry,
+		Health:       health,
+		Freshness:    cfg.Routing.Freshness,
+	}, nil), health, nil
+}
+
+// refreshHealth keeps the router's blended health score current.
+//
+// The interval is the health FRESHNESS bound, halved. Refreshing at exactly the
+// bound would leave every reading marginally stale by the time it was read and
+// fill the decision's Stale list with noise, which is the fastest way to teach
+// an operator to ignore it.
+func refreshHealth(ctx context.Context, h *routing.BreakerHealth, bound time.Duration) {
+	if bound <= 0 {
+		bound = 15 * time.Second
+	}
+	t := time.NewTicker(bound / 2)
+	defer t.Stop()
+
+	h.Refresh(time.Now())
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case now := <-t.C:
+			h.Refresh(now)
+		}
+	}
+}
+
 func buildSemanticCache(cfg config.Config) (*semantic.Cache, error) {
 	if !cfg.Cache.Enabled || !cfg.Cache.Semantic.Enabled {
 		return nil, nil

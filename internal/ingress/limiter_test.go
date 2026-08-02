@@ -49,10 +49,10 @@ func serveLimited(t *testing.T, pol limiter.Policy) (*httptest.Server, *mockprov
 		t.Fatalf("build limiter: %v", err)
 	}
 
-	srv := ingress.NewServer(
-		config.NewSnapshot(cfg),
-		provider.NewRegistry(anthropic.New(anthropic.WithBaseURL(upstream.URL))),
-		auth.NewAuthenticator(auth.NewStaticStore([]auth.KeyRecord{
+	srv := ingress.New(ingress.Deps{
+		Snapshot: config.NewSnapshot(cfg),
+		Registry: provider.NewRegistry(anthropic.New(anthropic.WithBaseURL(upstream.URL))),
+		Auth: auth.NewAuthenticator(auth.NewStaticStore([]auth.KeyRecord{
 			{
 				KeyHash:   devKeyHash,
 				Principal: auth.Principal{Team: "team-a", Product: "p", Environment: "prod", KeyID: "a"},
@@ -62,15 +62,20 @@ func serveLimited(t *testing.T, pol limiter.Policy) (*httptest.Server, *mockprov
 				Principal: auth.Principal{Team: "team-b", Product: "p", Environment: "prod", KeyID: "b"},
 			},
 		})),
-		slog.New(slog.NewJSONHandler(io.Discard, &slog.HandlerOptions{Level: slog.LevelError})),
-		nil, // telemetry disabled
-		nil, // cache disabled: a hit would skip the provider and distort the test
-		nil, // semantic tier: off
+		Log:       slog.New(slog.NewJSONHandler(io.Discard, &slog.HandlerOptions{Level: slog.LevelError})),
+		Telemetry: nil,
+		Cache:// telemetry disabled
+		nil,
+		Semantic:// cache disabled: a hit would skip the provider and distort the test
+		nil,
+		Limiter:// semantic tier: off
 		lim,
-		nil, // degradation ladder: none wired in tests
-		nil, // reliability executor: single-attempt path
+		Health: nil,
+		Executor:// degradation ladder: none wired in tests
+		nil,
+		Ready:// reliability executor: single-attempt path
 		func() bool { return true },
-	)
+	})
 	ts := httptest.NewServer(srv.Handler())
 	t.Cleanup(ts.Close)
 	return ts, mock

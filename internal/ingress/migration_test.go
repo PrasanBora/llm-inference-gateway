@@ -52,24 +52,30 @@ func serveWith(t *testing.T, baseURL string, cand config.Candidate) *httptest.Se
 		TotalDuration:    10 * time.Second,
 	}
 
-	srv := ingress.NewServer(
-		config.NewSnapshot(cfg),
-		allProviderRegistry(baseURL),
-		auth.NewAuthenticator(auth.NewStaticStore([]auth.KeyRecord{{
+	srv := ingress.New(ingress.Deps{
+		Snapshot: config.NewSnapshot(cfg),
+		Registry: allProviderRegistry(baseURL),
+		Auth: auth.NewAuthenticator(auth.NewStaticStore([]auth.KeyRecord{{
 			KeyHash: devKeyHash,
 			Principal: auth.Principal{
 				Team: "platform", Product: "test", Environment: "development", KeyID: "k",
 			},
 		}})),
-		slog.New(slog.NewJSONHandler(io.Discard, &slog.HandlerOptions{Level: slog.LevelError})),
-		nil, // telemetry disabled
-		nil, // cache disabled: a hit would mask which provider answered
-		nil, // semantic tier: off
-		nil, // limiter disabled: LimiterStage is a pass-through
-		nil, // degradation ladder: none wired in tests
-		nil, // reliability executor: single-attempt path
+		Log:       slog.New(slog.NewJSONHandler(io.Discard, &slog.HandlerOptions{Level: slog.LevelError})),
+		Telemetry: nil,
+		Cache:// telemetry disabled
+		nil,
+		Semantic:// cache disabled: a hit would mask which provider answered
+		nil,
+		Limiter:// semantic tier: off
+		nil,
+		Health:// limiter disabled: LimiterStage is a pass-through
+		nil,
+		Executor:// degradation ladder: none wired in tests
+		nil,
+		Ready:// reliability executor: single-attempt path
 		func() bool { return true },
-	)
+	})
 	ts := httptest.NewServer(srv.Handler())
 	t.Cleanup(ts.Close)
 	return ts

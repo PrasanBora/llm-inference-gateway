@@ -100,24 +100,28 @@ func newSemanticHarness(t *testing.T, rules []classify.Rule) *semanticHarness {
 		t.Fatalf("semantic tier not ready: %v", err)
 	}
 
-	srv := ingress.NewServer(
-		config.NewSnapshot(cfg),
-		provider.NewRegistry(openai.New(openai.WithBaseURL(upstream.URL))),
-		auth.NewAuthenticator(auth.NewStaticStore([]auth.KeyRecord{{
+	srv := ingress.New(ingress.Deps{
+		Snapshot: config.NewSnapshot(cfg),
+		Registry: provider.NewRegistry(openai.New(openai.WithBaseURL(upstream.URL))),
+		Auth: auth.NewAuthenticator(auth.NewStaticStore([]auth.KeyRecord{{
 			KeyHash: devKeyHash,
 			Principal: auth.Principal{
 				Team: "support", Product: "helpdesk", Environment: "prod", KeyID: "local-dev",
 			},
 		}})),
-		slog.New(slog.NewJSONHandler(io.Discard, &slog.HandlerOptions{Level: slog.LevelError})),
-		nil, // telemetry disabled
+		Log:       slog.New(slog.NewJSONHandler(io.Discard, &slog.HandlerOptions{Level: slog.LevelError})),
+		Telemetry: nil,
+		Cache:// telemetry disabled
 		cache.New(cache.NewMemoryStore(), cache.DefaultPolicy()),
-		sem,
-		nil, // limiter disabled: LimiterStage is a pass-through
-		nil, // degradation ladder: none wired in tests
-		nil, // reliability executor: single-attempt path
+		Semantic: sem,
+		Limiter:  nil,
+		Health:// limiter disabled: LimiterStage is a pass-through
+		nil,
+		Executor:// degradation ladder: none wired in tests
+		nil,
+		Ready:// reliability executor: single-attempt path
 		func() bool { return true },
-	)
+	})
 
 	ts := httptest.NewServer(srv.Handler())
 	t.Cleanup(ts.Close)

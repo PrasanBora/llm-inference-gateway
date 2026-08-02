@@ -22,6 +22,7 @@ import (
 	"github.com/PrasanBora/llm-inference-gateway/internal/classify"
 	"github.com/PrasanBora/llm-inference-gateway/internal/limiter"
 	"github.com/PrasanBora/llm-inference-gateway/internal/reliability"
+	"github.com/PrasanBora/llm-inference-gateway/internal/routing"
 )
 
 // Config is a full configuration snapshot.
@@ -51,6 +52,12 @@ type Config struct {
 	// (11-failover, 12-circuit-breaker). Adapters classify failures; this
 	// policy decides what to do about them, uniformly across providers.
 	Reliability reliability.Config `yaml:"reliability"`
+
+	// Routing is the intelligent-routing policy document (08-routing-engine).
+	// An empty block leaves the router unconfigured, and RoutingStage falls
+	// back to the capability-only walk — the routing policy is ADDITIVE, so a
+	// deployment that has not written one keeps the behavior it had.
+	Routing routing.Policies `yaml:"routing"`
 
 	Telemetry Telemetry `yaml:"telemetry"`
 }

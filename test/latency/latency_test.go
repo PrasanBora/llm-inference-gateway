@@ -82,28 +82,23 @@ func newGateway(t testing.TB) (*httptest.Server, *mockprovider.Server) {
 		},
 	}
 
-	srv := ingress.NewServer(
-		config.NewSnapshot(cfg),
-		provider.NewRegistry(anthropic.New(anthropic.WithBaseURL(upstream.URL))),
-		auth.NewAuthenticator(auth.NewStaticStore([]auth.KeyRecord{{
+	srv := ingress.New(ingress.Deps{
+		Snapshot: config.NewSnapshot(cfg),
+		Registry: provider.NewRegistry(anthropic.New(anthropic.WithBaseURL(upstream.URL))),
+		Auth: auth.NewAuthenticator(auth.NewStaticStore([]auth.KeyRecord{{
 			KeyHash: devKeyHash,
 			Principal: auth.Principal{
 				Team: "platform", Product: "latency", Environment: "test", KeyID: "bench",
 			},
 		}})),
 		// Discard logs: writing them would measure the log sink, not the gateway.
-		slog.New(slog.NewJSONHandler(io.Discard, &slog.HandlerOptions{Level: slog.LevelError})),
-		// Telemetry off: instrumenting the measurement would measure the
-		// instrumentation. 04 §2.9 requires it be free when disabled; the
-		// obs tests assert that separately.
-		nil,
-		nil, // cache disabled: measuring the gateway, not the cache
-		nil, // semantic tier: off
-		nil, // limiter disabled: LimiterStage is a pass-through
-		nil, // degradation ladder: none wired in tests
-		nil, // reliability executor: single-attempt path
-		func() bool { return true },
-	)
+		Log: slog.New(slog.NewJSONHandler(io.Discard, &slog.HandlerOptions{Level: slog.LevelError})),
+		// Everything below is off on purpose. This harness measures the
+		// gateway's OWN added latency, so every optional subsystem is nil:
+		// instrumenting the measurement would measure the instrumentation, and
+		// a cache hit would measure the cache.
+		Ready: func() bool { return true },
+	})
 
 	ts := httptest.NewServer(srv.Handler())
 	t.Cleanup(ts.Close)

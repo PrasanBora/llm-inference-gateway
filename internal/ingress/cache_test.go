@@ -57,24 +57,29 @@ func newCachedHarness(t *testing.T, store cache.Store) *cachedHarness {
 	}
 	cch := cache.New(store, cache.DefaultPolicy())
 
-	srv := ingress.NewServer(
-		config.NewSnapshot(cfg),
-		provider.NewRegistry(anthropic.New(anthropic.WithBaseURL(upstream.URL))),
-		auth.NewAuthenticator(auth.NewStaticStore([]auth.KeyRecord{{
+	srv := ingress.New(ingress.Deps{
+		Snapshot: config.NewSnapshot(cfg),
+		Registry: provider.NewRegistry(anthropic.New(anthropic.WithBaseURL(upstream.URL))),
+		Auth: auth.NewAuthenticator(auth.NewStaticStore([]auth.KeyRecord{{
 			KeyHash: devKeyHash,
 			Principal: auth.Principal{
 				Team: "platform", Product: "test", Environment: "development", KeyID: "local-dev",
 			},
 		}})),
-		slog.New(slog.NewJSONHandler(io.Discard, &slog.HandlerOptions{Level: slog.LevelError})),
-		nil, // telemetry disabled
+		Log:       slog.New(slog.NewJSONHandler(io.Discard, &slog.HandlerOptions{Level: slog.LevelError})),
+		Telemetry: nil,
+		Cache:// telemetry disabled
 		cch,
-		nil, // semantic tier: off
-		nil, // limiter disabled: LimiterStage is a pass-through
-		nil, // degradation ladder: none wired in tests
-		nil, // reliability executor: single-attempt path
+		Semantic: nil,
+		Limiter:// semantic tier: off
+		nil,
+		Health:// limiter disabled: LimiterStage is a pass-through
+		nil,
+		Executor:// degradation ladder: none wired in tests
+		nil,
+		Ready:// reliability executor: single-attempt path
 		func() bool { return true },
-	)
+	})
 
 	ts := httptest.NewServer(srv.Handler())
 	t.Cleanup(ts.Close)
@@ -317,10 +322,10 @@ func TestNoCrossTenantCacheHit(t *testing.T) {
 	}}
 
 	const keyB = "tenant-b-key"
-	srv := ingress.NewServer(
-		config.NewSnapshot(cfg),
-		provider.NewRegistry(anthropic.New(anthropic.WithBaseURL(upstream.URL))),
-		auth.NewAuthenticator(auth.NewStaticStore([]auth.KeyRecord{
+	srv := ingress.New(ingress.Deps{
+		Snapshot: config.NewSnapshot(cfg),
+		Registry: provider.NewRegistry(anthropic.New(anthropic.WithBaseURL(upstream.URL))),
+		Auth: auth.NewAuthenticator(auth.NewStaticStore([]auth.KeyRecord{
 			{
 				KeyHash:   devKeyHash,
 				Principal: auth.Principal{Team: "team-a", Product: "p", Environment: "prod", KeyID: "a"},
@@ -330,15 +335,19 @@ func TestNoCrossTenantCacheHit(t *testing.T) {
 				Principal: auth.Principal{Team: "team-b", Product: "p", Environment: "prod", KeyID: "b"},
 			},
 		})),
-		slog.New(slog.NewJSONHandler(io.Discard, &slog.HandlerOptions{Level: slog.LevelError})),
+		Log:       slog.New(slog.NewJSONHandler(io.Discard, &slog.HandlerOptions{Level: slog.LevelError})),
+		Telemetry: nil,
+		Cache:     cache.New(store, cache.DefaultPolicy()),
+		Semantic:  nil,
+		Limiter:// semantic tier: off
 		nil,
-		cache.New(store, cache.DefaultPolicy()),
-		nil, // semantic tier: off
-		nil, // limiter disabled: LimiterStage is a pass-through
-		nil, // degradation ladder: none wired in tests
-		nil, // reliability executor: single-attempt path
+		Health:// limiter disabled: LimiterStage is a pass-through
+		nil,
+		Executor:// degradation ladder: none wired in tests
+		nil,
+		Ready:// reliability executor: single-attempt path
 		func() bool { return true },
-	)
+	})
 	ts := httptest.NewServer(srv.Handler())
 	defer ts.Close()
 

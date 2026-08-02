@@ -113,20 +113,20 @@ func newHarness(t *testing.T) *harness {
 		},
 	}})
 
-	srv := ingress.NewServer(
-		config.NewSnapshot(cfg),
-		registry,
-		auth.NewAuthenticator(store),
-		log,
+	srv := ingress.New(ingress.Deps{
+		Snapshot: config.NewSnapshot(cfg),
+		Registry: registry,
+		Auth:     auth.NewAuthenticator(store),
+		Log:      log,
 		// nil telemetry -> obs.Disabled(): tests must not need a collector.
-		nil,
-		nil, // cache disabled: measuring the gateway, not the cache
-		nil, // semantic tier: off
-		nil, // limiter disabled: LimiterStage is a pass-through
-		nil, // degradation ladder: none wired in tests
-		nil, // reliability executor: single-attempt path
-		func() bool { return true },
-	)
+		Telemetry: nil,
+		Cache:     nil, // measuring the gateway, not the cache
+		Semantic:  nil,
+		Limiter:   nil, // LimiterStage is a pass-through
+		Health:    nil,
+		Executor:  nil, // single-attempt path
+		Ready:     func() bool { return true },
+	})
 
 	ts := httptest.NewServer(srv.Handler())
 	t.Cleanup(ts.Close)
@@ -926,19 +926,19 @@ func TestDrainingFailsReadinessButNotLiveness(t *testing.T) {
 		Candidates: []config.Candidate{{Provider: "anthropic", Model: "claude-sonnet-5"}},
 	}}
 
-	srv := ingress.NewServer(
-		config.NewSnapshot(cfg),
-		provider.NewRegistry(anthropic.New(anthropic.WithBaseURL(upstream.URL))),
-		auth.NewAuthenticator(auth.NewStaticStore(nil)),
-		slog.New(slog.NewJSONHandler(io.Discard, nil)),
-		nil,                          // telemetry disabled: tests must not need a collector
-		nil,                          // cache disabled
-		nil,                          // semantic tier: off
-		nil,                          // limiter disabled: LimiterStage is a pass-through
-		nil,                          // degradation ladder: none wired in tests
-		nil,                          // reliability executor: single-attempt path
-		func() bool { return false }, // draining
-	)
+	srv := ingress.New(ingress.Deps{
+		Snapshot:  config.NewSnapshot(cfg),
+		Registry:  provider.NewRegistry(anthropic.New(anthropic.WithBaseURL(upstream.URL))),
+		Auth:      auth.NewAuthenticator(auth.NewStaticStore(nil)),
+		Log:       slog.New(slog.NewJSONHandler(io.Discard, nil)),
+		Telemetry: nil,
+		Cache:     nil,
+		Semantic:  nil,
+		Limiter:   nil,
+		Health:    nil,
+		Executor:  nil,
+		Ready:     func() bool { return false }, // draining
+	})
 	ts := httptest.NewServer(srv.Handler())
 	defer ts.Close()
 
@@ -1056,22 +1056,16 @@ func TestOversizedRequestIsRejectedAtTheDoor(t *testing.T) {
 		Candidates: []config.Candidate{{Provider: "anthropic", Model: "claude-sonnet-5"}},
 	}}
 
-	srv := ingress.NewServer(
-		config.NewSnapshot(cfg),
-		provider.NewRegistry(anthropic.New(anthropic.WithBaseURL(upstream.URL))),
-		auth.NewAuthenticator(auth.NewStaticStore([]auth.KeyRecord{{
+	srv := ingress.New(ingress.Deps{
+		Snapshot: config.NewSnapshot(cfg),
+		Registry: provider.NewRegistry(anthropic.New(anthropic.WithBaseURL(upstream.URL))),
+		Auth: auth.NewAuthenticator(auth.NewStaticStore([]auth.KeyRecord{{
 			KeyHash:   devKeyHash,
 			Principal: auth.Principal{Team: "t", Product: "p", Environment: "e"},
 		}})),
-		slog.New(slog.NewJSONHandler(io.Discard, nil)),
-		nil, // telemetry disabled
-		nil, // cache disabled
-		nil, // semantic tier: off
-		nil, // limiter disabled: LimiterStage is a pass-through
-		nil, // degradation ladder: none wired in tests
-		nil, // reliability executor: single-attempt path
-		func() bool { return true },
-	)
+		Log:   slog.New(slog.NewJSONHandler(io.Discard, nil)),
+		Ready: func() bool { return true },
+	})
 	ts := httptest.NewServer(srv.Handler())
 	defer ts.Close()
 

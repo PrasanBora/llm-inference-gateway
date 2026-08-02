@@ -27,6 +27,7 @@ import (
 	"github.com/PrasanBora/llm-inference-gateway/internal/obs"
 	"github.com/PrasanBora/llm-inference-gateway/internal/provider"
 	"github.com/PrasanBora/llm-inference-gateway/internal/reliability"
+	"github.com/PrasanBora/llm-inference-gateway/internal/routing"
 
 	"go.opentelemetry.io/otel/trace"
 )
@@ -59,50 +60,80 @@ type Server struct {
 // tel may be nil, in which case telemetry is a no-op. That is deliberate: tests
 // and a bare `make run` must not require a collector, and 04 §2.9 forbids
 // telemetry from being a hard dependency of the request path.
-func NewServer(
-	snap *config.Snapshot,
-	registry *provider.Registry,
-	authn *auth.Authenticator,
-	log *slog.Logger,
-	tel *obs.Telemetry,
-	cch *cache.Cache,
-	sem *semantic.Cache,
-	lim *limiter.Limiter,
-	health *degrade.Health,
-	exec *reliability.Executor,
-	ready func() bool,
-) *Server {
-	if tel == nil {
-		tel = obs.Disabled()
+// Deps are the server's collaborators.
+//
+// A struct rather than a parameter list, and the reason is specific rather than
+// stylistic: seven of these twelve are optional nils, so a positional call site
+// is a column of bare `nil`s whose meaning is positional. One transposition
+// between two same-typed optional dependencies compiles cleanly and silently
+// disables the wrong subsystem — a class of bug that named fields make
+// unexpressible.
+type Deps struct {
+	// Snapshot, Registry, Auth, and Log are required.
+	Snapshot *config.Snapshot
+	Registry *provider.Registry
+	Auth     *auth.Authenticator
+	Log      *slog.Logger
+
+	// Telemetry may be nil, in which case it is a no-op. That is deliberate:
+	// tests and a bare `make run` must not require a collector, and 04 §2.9
+	// forbids telemetry from being a hard dependency of the request path.
+	Telemetry *obs.Telemetry
+
+	// Cache and Semantic are the two cache tiers. Either may be nil; a nil tier
+	// is a pass-through, which is the removability property 04 §2.5 requires.
+	Cache    *cache.Cache
+	Semantic *semantic.Cache
+
+	// Router is the policy router (08-routing-engine). Nil falls back to the
+	// capability-only walk, so the routing policy is additive rather than a
+	// migration — a deployment with no `routing:` block keeps what it had.
+	Router *routing.Router
+
+	// Limiter, Health, and Executor are the admission, degradation, and
+	// reliability layers. Each may be nil.
+	Limiter  *limiter.Limiter
+	Health   *degrade.Health
+	Executor *reliability.Executor
+
+	// Ready reports whether this instance should accept traffic. Required.
+	Ready func() bool
+}
+
+// New builds the gateway server.
+func New(d Deps) *Server {
+	if d.Telemetry == nil {
+		d.Telemetry = obs.Disabled()
 	}
 	return &Server{
-		snap:     snap,
-		registry: registry,
-		authn:    authn,
-		log:      log,
-		tel:      tel,
-		cache:    cch,
-		semantic: sem,
-		limiter:  lim,
-		health:   health,
-		exec:     exec,
-		ready:    ready,
+		snap:     d.Snapshot,
+		registry: d.Registry,
+		authn:    d.Auth,
+		log:      d.Log,
+		tel:      d.Telemetry,
+		cache:    d.Cache,
+		semantic: d.Semantic,
+		limiter:  d.Limiter,
+		health:   d.Health,
+		exec:     d.Executor,
+		ready:    d.Ready,
 
 		// Stage order is the pipeline of 04 §2.1. The cache sits between
 		// normalization and routing: it needs the canonical form to derive a
 		// key, and it must run before routing so a hit skips the routing
-		// decision and the provider call entirely. A nil cache makes CacheStage
-		// a pass-through, which is the removability property 04 §2.5 requires.
+		// decision and the provider call entirely.
 		pipeline: gateway.NewPipeline(
-			// The limiter is FIRST: 09 §1 requires rejection be cheaper than
+			// Classification runs before the limiter, which is the first thing
+			// that consumes the workload class.
+			gateway.ClassifyStage(d.Snapshot),
+			// The limiter is next: 09 §1 requires rejection be cheaper than
 			// admission, so a shed request must not pay for cache-key
 			// derivation, routing, or a provider socket.
-			gateway.ClassifyStage(snap),
-			gateway.LimiterStage(lim),
+			gateway.LimiterStage(d.Limiter),
 			gateway.NormalizeStage(),
-			gateway.CacheStage(cch, sem, snap),
-			gateway.RoutingStage(snap, registry),
-			gateway.ProviderStage(registry, exec),
+			gateway.CacheStage(d.Cache, d.Semantic, d.Snapshot),
+			gateway.RoutingStage(d.Snapshot, d.Registry, d.Router),
+			gateway.ProviderStage(d.Registry, d.Executor),
 		),
 	}
 }

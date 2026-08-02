@@ -15,6 +15,7 @@ import (
 	"github.com/PrasanBora/llm-inference-gateway/internal/limiter"
 	"github.com/PrasanBora/llm-inference-gateway/internal/provider"
 	"github.com/PrasanBora/llm-inference-gateway/internal/reliability"
+	"github.com/PrasanBora/llm-inference-gateway/internal/routing"
 )
 
 // NormalizeStage validates the canonical request (04 §2.4).
@@ -70,18 +71,31 @@ func NormalizeStage() Stage {
 //
 // It is in-process and deterministic given its inputs — no network calls on the
 // request path. Policy comes from the config snapshot (ADR-0014).
-func RoutingStage(snap *config.Snapshot, reg *provider.Registry) Stage {
+func RoutingStage(snap *config.Snapshot, reg *provider.Registry, router *routing.Router) Stage {
 	return StageFunc{StageName: StageRouting, Fn: func(_ context.Context, c *Ctx) error {
 		cfg := snap.Load()
 		c.PolicySnapshotVersion = cfg.Version
 
+		// The intelligent router (08-routing-engine) when one is configured;
+		// otherwise the capability-only walk below, which needs no policy
+		// document and no live signal.
+		//
+		// Both paths produce the same thing — an ordered plan — so nothing
+		// downstream branches on which one ran. That is what makes the routing
+		// policy ADDITIVE rather than a migration: a deployment with no
+		// `routing:` block keeps the behavior it had.
+		if router != nil {
+			return routeWithPolicy(c, router)
+		}
+
 		logical := c.Canonical.Model.Logical
 		if logical == "" {
 			// Capability-based selection resolves against the registry rather
-			// than a named logical model. Full implementation is Phase 6;
-			// until then an explicit rejection beats an arbitrary pick.
+			// than a named logical model. It needs the policy router above; an
+			// explicit rejection beats an arbitrary pick.
 			return canonical.Newf(canonical.CodeCapabilityUnsupported,
-				"capability-based model selection is not yet available; specify a logical model id")
+				"capability-based model selection requires a routing policy; "+
+					"specify a logical model id")
 		}
 
 		m, ok := cfg.Models[logical]
@@ -91,9 +105,9 @@ func RoutingStage(snap *config.Snapshot, reg *provider.Registry) Stage {
 		}
 
 		// The candidate funnel (08 §2): all -> capable -> eligible -> ranked.
-		// Phase 1 implements the capability filter; health and budget
-		// eligibility arrive with the circuit breaker (Phase 3) and the
-		// limiter (Phase 4).
+		// This path implements the capability filter and nothing else — no
+		// health, no budget, no cost. It is the floor a deployment gets before
+		// it writes a routing policy.
 		var capable []Candidate
 		var missingAll []canonical.Capability
 
@@ -134,6 +148,52 @@ func RoutingStage(snap *config.Snapshot, reg *provider.Registry) Stage {
 		c.Route = capable
 		return nil
 	}}
+}
+
+// routeWithPolicy runs the policy router and folds its decision onto the
+// request context.
+//
+// The decision is carried WHOLE rather than reduced to a target list. The plan
+// is what failover walks, but the funnel is what an operator reads when the
+// answer is surprising, and 08 §10 is explicit that the funnel belongs on the
+// success path too: "which capabilities cause the most exclusions" and "is this
+// canary weight actually being honored" are questions about requests that
+// SUCCEEDED, and a funnel emitted only on failure cannot answer either.
+func routeWithPolicy(c *Ctx, router *routing.Router) error {
+	d, err := router.Route(routing.Request{
+		Canonical:      c.Canonical,
+		Principal:      c.Principal,
+		EstInputTokens: c.Accounting.EstInputTokens,
+		BudgetSubject:  c.Principal.Team,
+		RequestID:      c.RequestID,
+	})
+	if err != nil {
+		return err
+	}
+
+	c.Decision = d
+	c.Route = make([]Candidate, 0, len(d.Plan))
+	for i := range d.Plan {
+		p := &d.Plan[i]
+		c.Route = append(c.Route, Candidate{
+			Provider: p.Provider,
+			Model:    p.Model,
+			Region:   p.Region,
+			Reason:   p.Reason,
+		})
+	}
+
+	// A plan whose primary is reachable only through a degradation ladder means
+	// no target could serve the request intact. That is a per-request
+	// degradation event, not a silent downgrade (04 §9).
+	if len(d.Plan) > 0 && d.Plan[0].Degraded {
+		c.RecordDegradation(StageRouting, "degraded_route",
+			"no candidate can serve this request unchanged")
+	}
+	for _, s := range d.Stale {
+		c.RecordDegradation(StageRouting, "stale_signal", s.Signal)
+	}
+	return nil
 }
 
 func dedupe(in []canonical.Capability) []canonical.Capability {

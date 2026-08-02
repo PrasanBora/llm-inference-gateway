@@ -87,6 +87,44 @@ auth:
         - chat:write
       policy_ref: default
 
+# Intelligent routing (08-routing-engine). Commented out because it is
+# ADDITIVE: with no `routing:` block the gateway uses the capability-only walk
+# over each model's candidate list, which is the behavior it had before this
+# existed and needs no live signals.
+#
+# Uncomment to turn it on. The pool below is what MAY be considered; the router
+# computes the order from live price and health. That is the difference between
+# a candidate list and an answer.
+#
+# routing:
+#   version: 1
+#   logical_models:
+#     chat-default:
+#       strategy: cheapest-capable
+#       candidates:
+#         - provider: anthropic
+#           model: claude-sonnet-5
+#         - provider: openai
+#           model: gpt-5-mini
+#       # max_candidates is the failover BREADTH bound. Unbounded failover is
+#       # how one degrading provider becomes a self-inflicted retry storm.
+#       fallback:
+#         max_candidates: 2
+#         on_exhaustion: error
+#
+#     chat-quality:
+#       # capability-first ranks by the operator's asserted tier, then by cost.
+#       # `tier` is a CONFIGURED assertion, not measured quality — real
+#       # quality-aware routing needs an eval signal this gateway does not have.
+#       strategy: capability-first
+#       constraints:
+#         required_capabilities: [tools, json_schema]
+#         min_context_tokens: 200000
+#       candidates:
+#         - provider: anthropic
+#           model: claude-opus-5
+#           tier: 1
+
 classification:
   # Classification assigns each request a workload class and the correctness
   # flags the request itself cannot express. The inputs are the authenticated
