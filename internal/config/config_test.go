@@ -4,6 +4,9 @@ import (
 	"os"
 	"path/filepath"
 	"testing"
+	"time"
+
+	"github.com/PrasanBora/llm-inference-gateway/internal/auth"
 )
 
 func TestValidateCatchesDanglingReferences(t *testing.T) {
@@ -186,5 +189,60 @@ func TestLoadRejectsAnInvalidFile(t *testing.T) {
 
 	if _, err := Load(filepath.Join(dir, "missing.yaml")); err == nil {
 		t.Error("expected an error for a missing file")
+	}
+}
+
+// TestShippedExampleConfigsLoadAndValidate guards the file a reader opens first.
+//
+// The example configs are documentation that executes. A key renamed in Go
+// without being renamed here produces a file that looks authoritative and
+// silently drops the section — which is worse than a file that fails to parse,
+// because nothing tells the reader their policy is not in force.
+func TestShippedExampleConfigsLoadAndValidate(t *testing.T) {
+	for _, path := range []string{
+		"../../config/gateway.yaml",
+		"../../deploy/config/gateway.yaml",
+	} {
+		t.Run(filepath.Base(filepath.Dir(path))+"/"+filepath.Base(path), func(t *testing.T) {
+			cfg, err := Load(path)
+			if err != nil {
+				t.Fatalf("Load(%s): %v", path, err)
+			}
+			if err := cfg.Validate(); err != nil {
+				t.Fatalf("Validate(%s): %v", path, err)
+			}
+		})
+	}
+}
+
+// TestExampleClassificationAssignsTheClassItDocuments closes the loop between
+// the example config and the semantic tier it is meant to demonstrate.
+//
+// Load + Validate would pass on a rules table that matched nothing at all. This
+// asserts the example actually classifies the principal it describes, so the
+// file cannot drift into being a syntactically valid no-op.
+func TestExampleClassificationAssignsTheClassItDocuments(t *testing.T) {
+	cfg, err := Load("../../config/gateway.yaml")
+	if err != nil {
+		t.Fatalf("load: %v", err)
+	}
+
+	v := cfg.Classification.Classify(
+		auth.Principal{Team: "support", Product: "helpdesk", Environment: "prod"},
+		"chat-default")
+	if v.Class != "faq" {
+		t.Errorf("class = %q, want faq — the documented FAQ rule does not fire", v.Class)
+	}
+	if v.MaxStaleness != 24*time.Hour {
+		t.Errorf("max staleness = %v, want 24h", v.MaxStaleness)
+	}
+
+	// The high-stakes rule is listed first precisely so it wins over any broader
+	// rule below it. If ordering ever stopped mattering, this is where it shows.
+	hs := cfg.Classification.Classify(
+		auth.Principal{Team: "payments", Product: "billing", Environment: "prod"},
+		"chat-default")
+	if !hs.HighStakes {
+		t.Errorf("verdict = %+v, want high_stakes for a billing workload", hs)
 	}
 }

@@ -18,6 +18,8 @@ import (
 
 	"gopkg.in/yaml.v3"
 
+	"github.com/PrasanBora/llm-inference-gateway/internal/cache/semantic"
+	"github.com/PrasanBora/llm-inference-gateway/internal/classify"
 	"github.com/PrasanBora/llm-inference-gateway/internal/limiter"
 	"github.com/PrasanBora/llm-inference-gateway/internal/reliability"
 )
@@ -33,6 +35,12 @@ type Config struct {
 	Models    map[string]Model    `yaml:"models"`
 	Auth      Auth                `yaml:"auth"`
 	Cache     Cache               `yaml:"cache"`
+
+	// Classification assigns each request its workload class and its
+	// correctness-floor flags (internal/classify). It is empty by default,
+	// which leaves every request unclassified — and therefore ineligible for
+	// the semantic cache, which is ADR-0007's opt-in expressed as a default.
+	Classification classify.Policy `yaml:"classification"`
 
 	// Limiter is the rate-limit and budget policy (09-rate-limiter). An empty
 	// policy means no limits are enforced, which is correct for local
@@ -153,6 +161,12 @@ type Cache struct {
 	KeyIncludeUser      bool     `yaml:"key_include_user"`
 
 	Redis CacheRedis `yaml:"redis"`
+
+	// Semantic is the second cache tier (07 §5, ADR-0007). It defaults OFF and
+	// must: the exact tier asserts an identity, the semantic tier asserts a
+	// similarity, and a false positive there returns a confidently wrong answer.
+	// ADR-0007 makes it opt-in and safe-class gated for exactly that reason.
+	Semantic semantic.Config `yaml:"semantic"`
 }
 
 // CacheRedis configures the shared store backing the cache (ADR-0005).
@@ -342,6 +356,35 @@ func (c Config) Validate() error {
 		}
 		if k.Team == "" || k.Product == "" || k.Environment == "" {
 			return fmt.Errorf("auth key %d must set team, product, and environment", i)
+		}
+	}
+	if err := c.Classification.Validate(); err != nil {
+		return err
+	}
+
+	// A semantic safe_class that no rule ever assigns is a tier that is on,
+	// configured, calibrated — and permanently inert. That failure is invisible
+	// at runtime (every request simply misses), so it is caught at load instead.
+	if c.Cache.Semantic.Enabled {
+		if err := c.checkSemanticClassesAreAssignable(); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// checkSemanticClassesAreAssignable reports a semantic allowlist that the
+// classification table cannot satisfy.
+func (c Config) checkSemanticClassesAreAssignable() error {
+	assigned := make(map[string]bool, len(c.Classification.Rules))
+	for _, r := range c.Classification.Rules {
+		assigned[r.Class] = true
+	}
+	for _, class := range c.Cache.Semantic.SafeClasses {
+		if !assigned[class] {
+			return fmt.Errorf("cache.semantic.safe_classes lists %q but no "+
+				"classification rule assigns that class; the semantic tier would "+
+				"never serve a hit", class)
 		}
 	}
 	return nil

@@ -87,6 +87,42 @@ auth:
         - chat:write
       policy_ref: default
 
+classification:
+  # Classification assigns each request a workload class and the correctness
+  # flags the request itself cannot express. The inputs are the authenticated
+  # principal and the logical model — never the request body, because a caller
+  # who could name their own class could opt themselves into probabilistic
+  # answers (07 §6.3).
+  #
+  # Rules are evaluated in order and the FIRST match wins, so exceptions go
+  # above the rules they carve out of. A rule with no `match` matches
+  # everything; it belongs last, and the loader refuses a config where it is
+  # not (it would shadow every rule after it).
+  #
+  # An unmatched request is unclassified, and an unclassified request is never
+  # eligible for the semantic cache. That is the default and it is the point.
+  rules:
+    # Anything touching money or identity: cacheable exactly, never
+    # semantically. An exact hit cannot be wrong; a semantic hit can.
+    - class: high-stakes
+      high_stakes: true
+      match:
+        products: [billing, identity]
+
+    # A support FAQ workload — repetitive, low-stakes, phrased a hundred ways.
+    # This is the shape the semantic tier exists for.
+    - class: faq
+      max_staleness_seconds: 86400
+      match:
+        products: [helpdesk]
+        environments: [prod]
+
+    # Local development: classified, but not into a semantic safe class, so it
+    # gets the exact tier and nothing more.
+    - class: internal-dev
+      match:
+        environments: [development]
+
 telemetry:
   log_level: info
   # Prompt and completion logging is opt-in and governed (13 §6, 14 §7).

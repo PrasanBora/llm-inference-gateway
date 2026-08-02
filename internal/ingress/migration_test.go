@@ -64,6 +64,7 @@ func serveWith(t *testing.T, baseURL string, cand config.Candidate) *httptest.Se
 		slog.New(slog.NewJSONHandler(io.Discard, &slog.HandlerOptions{Level: slog.LevelError})),
 		nil, // telemetry disabled
 		nil, // cache disabled: a hit would mask which provider answered
+		nil, // semantic tier: off
 		nil, // limiter disabled: LimiterStage is a pass-through
 		nil, // degradation ladder: none wired in tests
 		nil, // reliability executor: single-attempt path

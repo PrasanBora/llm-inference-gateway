@@ -18,6 +18,7 @@ import (
 
 	"github.com/PrasanBora/llm-inference-gateway/internal/auth"
 	"github.com/PrasanBora/llm-inference-gateway/internal/cache"
+	"github.com/PrasanBora/llm-inference-gateway/internal/cache/semantic"
 	"github.com/PrasanBora/llm-inference-gateway/internal/canonical"
 	"github.com/PrasanBora/llm-inference-gateway/internal/config"
 	"github.com/PrasanBora/llm-inference-gateway/internal/degrade"
@@ -41,6 +42,7 @@ type Server struct {
 	log      *slog.Logger
 	tel      *obs.Telemetry
 	cache    *cache.Cache
+	semantic *semantic.Cache
 	limiter  *limiter.Limiter
 	health   *degrade.Health
 	exec     *reliability.Executor
@@ -64,6 +66,7 @@ func NewServer(
 	log *slog.Logger,
 	tel *obs.Telemetry,
 	cch *cache.Cache,
+	sem *semantic.Cache,
 	lim *limiter.Limiter,
 	health *degrade.Health,
 	exec *reliability.Executor,
@@ -79,6 +82,7 @@ func NewServer(
 		log:      log,
 		tel:      tel,
 		cache:    cch,
+		semantic: sem,
 		limiter:  lim,
 		health:   health,
 		exec:     exec,
@@ -93,9 +97,10 @@ func NewServer(
 			// The limiter is FIRST: 09 §1 requires rejection be cheaper than
 			// admission, so a shed request must not pay for cache-key
 			// derivation, routing, or a provider socket.
+			gateway.ClassifyStage(snap),
 			gateway.LimiterStage(lim),
 			gateway.NormalizeStage(),
-			gateway.CacheStage(cch, snap),
+			gateway.CacheStage(cch, sem, snap),
 			gateway.RoutingStage(snap, registry),
 			gateway.ProviderStage(registry, exec),
 		),
@@ -490,6 +495,15 @@ func (s *Server) writeUnary(ctx context.Context, w http.ResponseWriter, r *http.
 		s.cache.WriteBehind(context.WithoutCancel(ctx), wb, c.Response, c.Response.Gateway.ServedBy)
 	}
 
+	// The semantic index is written from its OWN token, never inferred from the
+	// exact one. The two gates disagree by design — the semantic floor is a
+	// strict subset (07 §6) — so a response can be legitimately storable exactly
+	// and ineligible semantically. Deriving one write from the other would index
+	// requests the semantic gate refused.
+	if wb, ok := c.SemanticWriteback.(*semantic.Writeback); ok && wb != nil && s.semantic != nil {
+		s.semantic.WriteBehind(context.WithoutCancel(ctx), wb, c.Response, c.Response.Gateway.ServedBy)
+	}
+
 	// Settle the reservation against the provider-reported actual. Detached from
 	// ctx because the caller has been served and the request context is about to
 	// be cancelled — a reservation left unsettled would linger until its TTL
@@ -526,11 +540,40 @@ func (s *Server) writeStream(
 	// drives it, writes back only on a terminal `done`, and discards on error
 	// or on a Close that arrives first — which is exactly the cancellation
 	// signal, since the pump's Close is unconditional and deferred.
+	//
+	// One capture serves both tiers, and each tier's write is gated on its OWN
+	// token. Two captures would accumulate the same stream twice; one capture
+	// whose semantic write hung off the exact write-behind would let one verdict
+	// govern two tiers that gate independently — and they do disagree, in the
+	// direction "exact yes, semantic no" (a high-stakes request is the everyday
+	// case).
+	//
+	// The condition admits the reverse case too, which today cannot happen: the
+	// semantic floor runs the exact gate and narrows it, so a semantic token
+	// without an exact one is unreachable. Encoding that subset relation here
+	// would make this call site depend on a property that lives in floor.go and
+	// could be relaxed there without anyone thinking to look here.
 	stream := c.StreamHandle
-	if wb, ok := c.CacheWriteback.(*cache.Writeback); ok && wb != nil && s.cache != nil {
+	exactWB, _ := c.CacheWriteback.(*cache.Writeback)
+	semWB, _ := c.SemanticWriteback.(*semantic.Writeback)
+	if s.cache == nil {
+		exactWB = nil
+	}
+	if s.semantic == nil {
+		semWB = nil
+	}
+	if exactWB != nil || semWB != nil {
+		var opts []cache.CaptureOption
+		if semWB != nil {
+			sem, servedBy := s.semantic, meta.ServedBy
+			writeCtx := context.WithoutCancel(ctx)
+			opts = append(opts, cache.OnAssembled(func(resp *canonical.Response) {
+				sem.WriteBehind(writeCtx, semWB, resp, servedBy)
+			}))
+		}
 		stream = cache.NewStreamCapture(
-			context.WithoutCancel(ctx), stream, s.cache, wb, meta.ServedBy,
-			c.Canonical.Model.Logical)
+			context.WithoutCancel(ctx), stream, s.cache, exactWB, meta.ServedBy,
+			c.Canonical.Model.Logical, opts...)
 	}
 
 	res := pumpStream(ctx, sw, stream, c, cfg.Server.StreamTimeouts, meta.ServedBy)

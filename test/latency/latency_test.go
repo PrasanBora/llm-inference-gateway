@@ -98,6 +98,7 @@ func newGateway(t testing.TB) (*httptest.Server, *mockprovider.Server) {
 		// obs tests assert that separately.
 		nil,
 		nil, // cache disabled: measuring the gateway, not the cache
+		nil, // semantic tier: off
 		nil, // limiter disabled: LimiterStage is a pass-through
 		nil, // degradation ladder: none wired in tests
 		nil, // reliability executor: single-attempt path

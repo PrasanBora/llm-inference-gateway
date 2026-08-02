@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/PrasanBora/llm-inference-gateway/internal/cache"
+	"github.com/PrasanBora/llm-inference-gateway/internal/cache/semantic"
 	"github.com/PrasanBora/llm-inference-gateway/internal/canonical"
 	"github.com/PrasanBora/llm-inference-gateway/internal/config"
 	"github.com/PrasanBora/llm-inference-gateway/internal/limiter"
@@ -173,6 +174,29 @@ func dedupe(in []canonical.Capability) []canonical.Capability {
 // against the target's own tokenizer is phase 2. Phase 2 is not yet
 // implemented, so today a hard cost ceiling is enforced against the coarse
 // figure alone — recorded here because it is a real limitation, not a detail.
+// ClassifyStage assigns the operator-declared properties of the request that the
+// request itself cannot express (see package classify).
+//
+// It runs FIRST — ahead of the limiter — because the limiter is the first thing
+// that consumes the class, to select a partitioned capacity share. A class
+// computed later would be a class the admission decision could not use.
+//
+// It makes no network call and touches no shared state: it is a table walk over
+// the config snapshot. It is a stage anyway rather than a line in the handler
+// because that puts its verdict in the span ledger, where "why did this request
+// get this class?" is answerable from a trace rather than by re-deriving the
+// table by hand.
+func ClassifyStage(snap *config.Snapshot) Stage {
+	return StageFunc{StageName: StageClassify, Fn: func(_ context.Context, c *Ctx) error {
+		var logical string
+		if c.Canonical != nil {
+			logical = c.Canonical.Model.Logical
+		}
+		c.Classification = snap.Load().Classification.Classify(c.Principal, logical)
+		return nil
+	}}
+}
+
 func LimiterStage(lim *limiter.Limiter) Stage {
 	return StageFunc{StageName: StageLimiter, Fn: func(ctx context.Context, c *Ctx) error {
 		if lim == nil {
@@ -180,9 +204,13 @@ func LimiterStage(lim *limiter.Limiter) Stage {
 		}
 
 		req := limiter.Request{
-			RequestID:      c.RequestID,
-			Principal:      c.Principal,
-			Stream:         c.Stream,
+			RequestID: c.RequestID,
+			Principal: c.Principal,
+			Stream:    c.Stream,
+			// The workload class selects among class-scoped bounds (09 §9.1).
+			// It comes from ClassifyStage rather than from the body, so a caller
+			// cannot name the capacity share they draw on.
+			Class:          c.Classification.Class,
 			EstInputTokens: lim.Policy().EstimateInputTokens(c.RawBodyBytes),
 		}
 		// The model hint and max_tokens are read from the canonical form when it
@@ -265,7 +293,7 @@ func CancelLimiter(ctx context.Context, lim *limiter.Limiter, c *Ctx) {
 // On a miss this stage leaves ctx untouched except for the recorded outcome, so
 // routing sees exactly what it would see with the stage deleted. That is the
 // removability property 04 §2.5 requires.
-func CacheStage(c *cache.Cache, snap *config.Snapshot) Stage {
+func CacheStage(c *cache.Cache, sem *semantic.Cache, snap *config.Snapshot) Stage {
 	return StageFunc{StageName: StageCache, Fn: func(ctx context.Context, gc *Ctx) error {
 		if c == nil {
 			return nil
@@ -273,44 +301,105 @@ func CacheStage(c *cache.Cache, snap *config.Snapshot) Stage {
 
 		cfg := snap.Load()
 
+		// The model version fingerprints the candidate set behind the logical
+		// model at this config version. A candidate change must invalidate
+		// entries, or a rollback would serve answers from the model it rolled
+		// back from (07 §8.2).
+		modelVersion := modelVersionFingerprint(cfg, gc.Canonical.Model.Logical)
+
+		// The floor inputs come from policy, not from the request: they are
+		// properties of the CONTENT and of the workload, which a caller may
+		// neither assert nor clear on their end user's behalf (07 §6.3).
 		res := c.Lookup(ctx, cache.LookupRequest{
-			Principal: gc.Principal,
-			Request:   gc.Canonical,
-			// The model version fingerprints the candidate set behind the
-			// logical model at this config version. A candidate change must
-			// invalidate entries, or a rollback would serve answers from the
-			// model it rolled back from (07 §8.2).
-			ModelVersion: modelVersionFingerprint(cfg, gc.Canonical.Model.Logical),
+			Principal:         gc.Principal,
+			Request:           gc.Canonical,
+			ModelVersion:      modelVersion,
+			RequiresFreshness: gc.Classification.RequiresFreshness,
+			NonPersistable:    gc.Classification.NonPersistable,
+			MaxStaleness:      gc.Classification.MaxStaleness,
 		})
 
 		gc.Cache = res.Outcome
 		gc.CacheWriteback = res.Writeback
 
-		if !res.Hit() {
+		if res.Hit() {
+			return serveFromCache(ctx, gc, res.Entry, res.Response, "exact")
+		}
+
+		// EXACT FIRST, SEMANTIC SECOND — never the reverse, and never in
+		// parallel. The exact tier asserts an IDENTITY and is free; the semantic
+		// tier asserts a SIMILARITY and costs an embedding round trip. Consulting
+		// the expensive, probabilistic tier for a question the free, exact tier
+		// can answer would pay latency to be less certain (07 §5, ADR-0007).
+		if sem == nil {
 			return nil
 		}
 
-		// A hit is indistinguishable to the caller except for lower latency and
-		// the cache telemetry attribute. The originating model is carried
-		// explicitly because there is no attempt to derive it from.
-		if res.Entry != nil {
-			gc.ServedByOverride = res.Entry.ServedBy
+		sres := sem.Lookup(ctx, semantic.LookupRequest{
+			Principal:    gc.Principal,
+			Request:      gc.Canonical,
+			Exact:        res,
+			ExactPolicy:  c.Policy(),
+			ModelVersion: modelVersion,
+
+			RequiresFreshness: gc.Classification.RequiresFreshness,
+			NonPersistable:    gc.Classification.NonPersistable,
+			MaxStaleness:      gc.Classification.MaxStaleness,
+
+			// HighStakes and Class gate this tier and only this tier. An
+			// unclassified request is refused here by the tier's own rule —
+			// which is why an unwired ClassifyStage leaves the semantic cache
+			// inert rather than leaving it permissive.
+			HighStakes: gc.Classification.HighStakes,
+			Class:      gc.Classification.Class,
+		})
+
+		// The semantic outcome supersedes the exact miss only when it has
+		// something to say; an ineligible or missed semantic lookup must leave
+		// the exact tier's recorded outcome intact.
+		if sres.Outcome.Outcome != "" {
+			gc.Cache = sres.Outcome
+		}
+		if sres.Writeback != nil {
+			gc.SemanticWriteback = sres.Writeback
 		}
 
-		if gc.Stream {
-			// Replay as a STREAM. A caller that asked for a stream gets one,
-			// even though the cached artifact is a complete response — 07 §7
-			// and 10 §8 make that the difference between a transparent cache
-			// and one the caller can detect.
-			gc.StreamHandle = cache.NewReplayStream(ctx, res.Entry, cache.ReplayOptions{})
-		} else {
-			gc.Response = res.Response
+		if !sres.Hit() {
+			return nil
 		}
-
-		// Short-circuit straight to egress, skipping routing and the provider
-		// call entirely — the whole point of the tier.
-		return ShortCircuit("cache hit")
+		return serveFromCache(ctx, gc, sres.Entry, sres.Response, "semantic")
 	}}
+}
+
+// serveFromCache short-circuits the pipeline with a cached answer.
+//
+// Skipping routing and the provider call entirely is the whole point of the
+// tier; a hit that still consulted the router would have paid for the decision
+// it did not use.
+func serveFromCache(
+	ctx context.Context,
+	gc *Ctx,
+	entry *cache.Entry,
+	resp *canonical.Response,
+	tier string,
+) error {
+	// A hit is indistinguishable to the caller except for lower latency and the
+	// cache telemetry attribute. The originating model is carried explicitly
+	// because there is no attempt to derive it from (10 §8.2).
+	if entry != nil {
+		gc.ServedByOverride = entry.ServedBy
+	}
+
+	if gc.Stream {
+		// Replay as a STREAM. A caller that asked for a stream gets one, even
+		// though the cached artifact is a complete response — 07 §7 and 10 §8
+		// make that the difference between a transparent cache and one the
+		// caller can detect.
+		gc.StreamHandle = cache.NewReplayStream(ctx, entry, cache.ReplayOptions{})
+	} else {
+		gc.Response = resp
+	}
+	return ShortCircuit(tier + " cache hit")
 }
 
 // modelVersionFingerprint derives a stable identity for the candidate set behind

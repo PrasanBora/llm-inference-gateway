@@ -91,6 +91,17 @@ type StreamCapture struct {
 	terminated bool
 	settled    chan struct{}
 	settleOnce sync.Once
+
+	// assembled are the extra sinks for a cleanly completed stream — the
+	// semantic tier, today.
+	//
+	// They exist because the two cache tiers gate INDEPENDENTLY: a response the
+	// exact tier declines may still be semantically storable and vice versa
+	// (07 §6). If the semantic write were chained off this capture's own write
+	// it would inherit the exact tier's verdict, silently making one gate
+	// govern two decisions. So observers fire on assembly, before and regardless
+	// of whether this capture stores anything itself.
+	assembled []func(*canonical.Response)
 }
 
 type toolAccumulator struct {
@@ -119,8 +130,9 @@ func NewStreamCapture(
 	wb *Writeback,
 	servedBy *canonical.ServedBy,
 	logicalModel string,
+	opts ...CaptureOption,
 ) *StreamCapture {
-	return &StreamCapture{
+	s := &StreamCapture{
 		ctx:          ctx,
 		inner:        inner,
 		cache:        c,
@@ -130,6 +142,32 @@ func NewStreamCapture(
 		text:         make(map[int][]byte),
 		tools:        make(map[int]*toolAccumulator),
 		settled:      make(chan struct{}),
+	}
+	for _, o := range opts {
+		o(s)
+	}
+	return s
+}
+
+// CaptureOption configures a StreamCapture.
+type CaptureOption func(*StreamCapture)
+
+// OnAssembled registers a sink for the response reassembled from a cleanly
+// completed stream.
+//
+// It is called exactly once per stream, and only on a terminal `done` — the
+// same bar this package's own write-behind holds itself to, because a partial
+// answer is not an answer (07 §7.1). It is NOT called for a stream that errored,
+// was cancelled, or was closed early.
+//
+// The callback runs on the pump's goroutine after the accumulator's lock is
+// released, so it must not block: anything slow belongs in a write-behind of the
+// sink's own.
+func OnAssembled(fn func(*canonical.Response)) CaptureOption {
+	return func(s *StreamCapture) {
+		if fn != nil {
+			s.assembled = append(s.assembled, fn)
+		}
 	}
 }
 
@@ -222,7 +260,16 @@ func (s *StreamCapture) observe(ev *provider.Event) {
 		s.sawDone = true
 		s.terminated = true
 		entry := s.assembleLocked()
+		observers := s.assembled
 		s.mu.Unlock()
+
+		// Other sinks see the assembled answer first and unconditionally. They
+		// are not downstream of this capture's own write decision (see the
+		// assembled field).
+		for _, fn := range observers {
+			fn(entry)
+		}
+
 		// The write is started AFTER the lock is released and OFF this goroutine:
 		// putting a store round-trip between the provider's `done` and the
 		// client's terminal event would spend the store's latency on the client's

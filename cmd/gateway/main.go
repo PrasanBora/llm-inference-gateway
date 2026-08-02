@@ -15,6 +15,7 @@ import (
 
 	"github.com/PrasanBora/llm-inference-gateway/internal/auth"
 	"github.com/PrasanBora/llm-inference-gateway/internal/cache"
+	"github.com/PrasanBora/llm-inference-gateway/internal/cache/semantic"
 	"github.com/PrasanBora/llm-inference-gateway/internal/config"
 	"github.com/PrasanBora/llm-inference-gateway/internal/config/watch"
 	"github.com/PrasanBora/llm-inference-gateway/internal/degrade"
@@ -119,6 +120,11 @@ func run() error {
 		return err
 	}
 
+	sem, err := buildSemanticCache(cfg)
+	if err != nil {
+		return err
+	}
+
 	lim, err := buildLimiter(cfg)
 	if err != nil {
 		return err
@@ -133,7 +139,7 @@ func run() error {
 	// must fail readiness so the load balancer stops sending it new work, while
 	// staying live long enough to finish in-flight streams (04 §9, Phase 7).
 	var draining atomic.Bool
-	srv := ingress.NewServer(snap, registry, authn, log, tel, cch, lim, health, exec, func() bool { return !draining.Load() })
+	srv := ingress.NewServer(snap, registry, authn, log, tel, cch, sem, lim, health, exec, func() bool { return !draining.Load() })
 
 	httpServer := &http.Server{
 		Addr:    cfg.Server.Addr,
@@ -354,4 +360,37 @@ func buildLimiter(cfg config.Config) (*limiter.Limiter, error) {
 	}
 
 	return limiter.New(cfg.Limiter, limiter.Options{Store: store})
+}
+
+// buildSemanticCache constructs the semantic cache tier (07 §5, ADR-0007).
+//
+// Returning nil is the DEFAULT and is a supported outcome: CacheStage simply
+// stops after the exact tier. The semantic tier asserts a similarity rather than
+// an identity, so a false positive returns a confidently wrong answer — ADR-0007
+// makes it opt-in for that reason, and a deployment that has not tuned its
+// threshold against a measured false-positive rate should not have it on.
+func buildSemanticCache(cfg config.Config) (*semantic.Cache, error) {
+	if !cfg.Cache.Enabled || !cfg.Cache.Semantic.Enabled {
+		return nil, nil
+	}
+
+	client := &http.Client{Timeout: 30 * time.Second}
+
+	embedder, err := cfg.Cache.Semantic.NewEmbedder(client)
+	if err != nil {
+		return nil, fmt.Errorf("semantic cache embedder: %w", err)
+	}
+	index, err := cfg.Cache.Semantic.NewIndex(client)
+	if err != nil {
+		return nil, fmt.Errorf("semantic cache index: %w", err)
+	}
+
+	opts := []semantic.Option{}
+	if v, err := cfg.Cache.Semantic.NewVerifier(client); err != nil {
+		return nil, fmt.Errorf("semantic cache verifier: %w", err)
+	} else if v != nil {
+		opts = append(opts, semantic.WithVerifier(v))
+	}
+
+	return semantic.New(embedder, index, cfg.Cache.Semantic.Policy(), opts...), nil
 }

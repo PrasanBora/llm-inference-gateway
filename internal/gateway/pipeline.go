@@ -12,6 +12,7 @@ import (
 // Stage names. Each corresponds to a module in 04-system-design §2.
 const (
 	StageIngress   = "ingress"
+	StageClassify  = "classify"
 	StageLimiter   = "limiter"
 	StageNormalize = "normalize"
 	StageCache     = "cache"

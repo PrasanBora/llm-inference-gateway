@@ -8,6 +8,7 @@ import (
 
 	"github.com/PrasanBora/llm-inference-gateway/internal/auth"
 	"github.com/PrasanBora/llm-inference-gateway/internal/canonical"
+	"github.com/PrasanBora/llm-inference-gateway/internal/classify"
 	"github.com/PrasanBora/llm-inference-gateway/internal/provider"
 )
 
@@ -48,6 +49,13 @@ type Ctx struct {
 	// Principal is present and trustworthy after ingress, or the request was
 	// rejected. No stage after ingress re-checks the credential (04 §2.2).
 	Principal auth.Principal
+
+	// Classification is the operator-declared shape of this request: its
+	// workload class and the correctness-floor flags the canonical request
+	// cannot express (package classify). Assigned once by ClassifyStage from
+	// the principal and the logical target, and read by the limiter and by both
+	// cache tiers — one vocabulary, so a class means the same thing everywhere.
+	Classification classify.Verdict
 
 	// Canonical is the spine: the vendor-free request. Everything after
 	// normalization consumes this and never re-parses the raw body.
@@ -100,6 +108,13 @@ type Ctx struct {
 	// not be stored — a deny/readonly directive, an ineligible request, or a
 	// hit (re-writing a hit would renew its TTL past its own staleness bound).
 	CacheWriteback any
+
+	// SemanticWriteback is the semantic tier's write token, kept separate from
+	// CacheWriteback because the two tiers are written independently: a response
+	// can be eligible for exact storage and ineligible for semantic (the
+	// semantic floor is strictly stricter, 07 §6), and writing one must never
+	// imply the other.
+	SemanticWriteback any
 
 	// RawBodyBytes is the inbound body size, set by ingress.
 	//

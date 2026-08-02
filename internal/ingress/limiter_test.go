@@ -65,6 +65,7 @@ func serveLimited(t *testing.T, pol limiter.Policy) (*httptest.Server, *mockprov
 		slog.New(slog.NewJSONHandler(io.Discard, &slog.HandlerOptions{Level: slog.LevelError})),
 		nil, // telemetry disabled
 		nil, // cache disabled: a hit would skip the provider and distort the test
+		nil, // semantic tier: off
 		lim,
 		nil, // degradation ladder: none wired in tests
 		nil, // reliability executor: single-attempt path

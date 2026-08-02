@@ -69,6 +69,7 @@ func serveReliable(t *testing.T, cfgRel reliability.Config) (*httptest.Server, *
 		slog.New(slog.NewJSONHandler(io.Discard, &slog.HandlerOptions{Level: slog.LevelError})),
 		nil, // telemetry
 		nil, // cache: a hit would skip the provider entirely and void the counts
+		nil, // semantic tier: off
 		nil, // limiter
 		nil, // degradation ladder
 		exec,
