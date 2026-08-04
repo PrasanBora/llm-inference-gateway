@@ -6,6 +6,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"strings"
 	"time"
 
 	"github.com/PrasanBora/llm-inference-gateway/internal/cache"
@@ -790,4 +791,90 @@ func RefreshStreamAttempts(c *Ctx) {
 	if served := s.Served(); served != nil {
 		c.ServedByOverride = served
 	}
+}
+
+// RefineReservationStage is ADR-0016 phase 2: the authoritative reservation,
+// taken against the tokenizer of the target the request is actually routed to.
+//
+// # Why a second estimate exists at all
+//
+// The limiter runs FIRST, before normalization and before routing, because
+// 09 §1 requires rejection to be cheaper than admission — a shed request must
+// not pay for a cache key, a routing decision, or a provider socket. But a stage
+// that runs before routing has no chosen provider, and 15 §3.2 is equally clear
+// that "estimating with the wrong tokenizer produces a wrong budget check."
+//
+// Both cannot be satisfied by one estimate, so ADR-0016 takes two: a coarse,
+// deliberately conservative GATE that only ever declines to reject early, and
+// this — the precise reservation, taken at the first moment the right tokenizer
+// is knowable.
+//
+// # Why it accrues rather than re-reserves
+//
+// The reservation already exists; what changes is the number behind it. Accrue
+// is the limiter's own verb for "consumption is larger than we thought"
+// (09 §3.4), and it is the same call a stream makes per chunk. Cancelling and
+// re-reserving would open a window in which this request holds nothing and a
+// concurrent one could take the capacity it was already admitted against.
+//
+// # Why exceeding a HARD ceiling here refuses the request
+//
+// A soft threshold warns. A hard ceiling is a promise about real money, and
+// ADR-0013 goes as far as failing CLOSED when it cannot be evaluated at all —
+// so a ceiling that can now be evaluated precisely, and is exceeded, must
+// refuse. Discovering it at settle instead would mean the spend has already
+// happened.
+func RefineReservationStage(reg *provider.Registry, lim *limiter.Limiter) Stage {
+	return StageFunc{StageName: StageRefine, Fn: func(ctx context.Context, c *Ctx) error {
+		res, ok := c.Reservation.(*limiter.Reservation)
+		if !ok || res == nil || lim == nil || reg == nil || len(c.Route) == 0 {
+			return nil
+		}
+
+		// The PRIMARY target. Failover re-derives against whichever candidate
+		// actually serves — a different tokenizer is a different number, which
+		// is precisely why the estimate cannot be computed once and carried.
+		primary := c.Route[0]
+		exact, ok := reg.CountInputTokens(c.Canonical, provider.Target{
+			Provider: primary.Provider,
+			Model:    primary.Model,
+			Region:   primary.Region,
+		})
+		if !ok {
+			// No counter for this target. The coarse gate's figure stands, which
+			// is exactly the behaviour that existed before phase 2 — the
+			// refinement is additive and its absence is not a failure.
+			return nil
+		}
+
+		delta := exact - c.Accounting.EstInputTokens
+		c.Accounting.EstInputTokens = exact
+		if delta <= 0 {
+			// The precise count came in at or below the coarse gate's. Nothing
+			// to accrue: the gate is required to be conservative, so this is the
+			// expected direction and not an anomaly. Refunding the difference
+			// would be wrong — the reservation is a CEILING held for this
+			// request, and shrinking it mid-flight would let a concurrent
+			// request take capacity this one may still need for its output.
+			return nil
+		}
+
+		out, err := lim.Accrue(ctx, res, limiter.Usage{InputTokens: delta})
+		if err != nil {
+			// Accrual is best-effort against the store; a failure here must not
+			// fail a request that was already admitted (ADR-0013's fail-open
+			// half). The divergence is recorded so it is not silent.
+			c.RecordDegradation(StageRefine, "limiter_accrue_failed", err.Error())
+			return nil
+		}
+		for _, d := range out.Degradations {
+			c.RecordDegradation(StageRefine, d.Kind, d.Reason)
+		}
+		if len(out.ExceededHard) > 0 {
+			return canonical.Newf(canonical.CodeBudgetExceeded,
+				"the precise token count for this request exceeds a hard ceiling (%s)",
+				strings.Join(out.ExceededHard, ", "))
+		}
+		return nil
+	}}
 }

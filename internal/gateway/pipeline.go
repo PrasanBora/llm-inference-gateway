@@ -17,6 +17,7 @@ const (
 	StageNormalize = "normalize"
 	StageCache     = "cache"
 	StageRouting   = "routing"
+	StageRefine    = "refine_reservation"
 	StageProvider  = "provider"
 	StageEgress    = "egress"
 )

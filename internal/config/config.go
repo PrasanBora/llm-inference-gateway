@@ -26,6 +26,7 @@ import (
 	"github.com/PrasanBora/llm-inference-gateway/internal/limiter"
 	"github.com/PrasanBora/llm-inference-gateway/internal/reliability"
 	"github.com/PrasanBora/llm-inference-gateway/internal/routing"
+	"github.com/PrasanBora/llm-inference-gateway/internal/shed"
 )
 
 // Config is a full configuration snapshot.
@@ -61,6 +62,11 @@ type Config struct {
 	// back to the capability-only walk — the routing policy is ADDITIVE, so a
 	// deployment that has not written one keeps the behavior it had.
 	Routing routing.Policies `yaml:"routing"`
+
+	// Shed is overload control (internal/shed). An empty block leaves the
+	// shedder unbuilt, which is the behaviour every deployment had before it
+	// existed: accept work until the process falls over.
+	Shed shed.Policy `yaml:"shed"`
 
 	// Cost is the metering, pricing, and attribution policy (15-cost-tracking).
 	// An empty block leaves the meter unbuilt and the request path unchanged —

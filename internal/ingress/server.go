@@ -29,6 +29,7 @@ import (
 	"github.com/PrasanBora/llm-inference-gateway/internal/provider"
 	"github.com/PrasanBora/llm-inference-gateway/internal/reliability"
 	"github.com/PrasanBora/llm-inference-gateway/internal/routing"
+	"github.com/PrasanBora/llm-inference-gateway/internal/shed"
 
 	"go.opentelemetry.io/otel/trace"
 )
@@ -46,6 +47,7 @@ type Server struct {
 	cache    *cache.Cache
 	semantic *semantic.Cache
 	meter    *cost.Meter
+	shedder  *shed.Shedder
 	limiter  *limiter.Limiter
 	health   *degrade.Health
 	exec     *reliability.Executor
@@ -98,6 +100,11 @@ type Deps struct {
 	// request's outcome.
 	Meter *cost.Meter
 
+	// Shedder is self-preservation overload control (internal/shed). Nil
+	// disables it, which is the behaviour every deployment had before it
+	// existed: the process accepts work until it falls over.
+	Shedder *shed.Shedder
+
 	// Limiter, Health, and Executor are the admission, degradation, and
 	// reliability layers. Each may be nil.
 	Limiter  *limiter.Limiter
@@ -122,6 +129,7 @@ func New(d Deps) *Server {
 		cache:    d.Cache,
 		semantic: d.Semantic,
 		meter:    d.Meter,
+		shedder:  d.Shedder,
 		limiter:  d.Limiter,
 		health:   d.Health,
 		exec:     d.Executor,
@@ -142,6 +150,9 @@ func New(d Deps) *Server {
 			gateway.NormalizeStage(),
 			gateway.CacheStage(d.Cache, d.Semantic, d.Snapshot),
 			gateway.RoutingStage(d.Snapshot, d.Registry, d.Router),
+			// ADR-0016 phase 2, immediately after routing: the first moment the
+			// right tokenizer is knowable, and still before the provider call.
+			gateway.RefineReservationStage(d.Registry, d.Limiter),
 			gateway.ProviderStage(d.Registry, d.Executor),
 		),
 	}
@@ -292,6 +303,31 @@ func (s *Server) authenticated(next func(http.ResponseWriter, *http.Request, aut
 			writeError(w, r, err)
 			return
 		}
+
+		// Overload control, as early as the principal allows.
+		//
+		// It sits AFTER auth and before everything else, and both halves of that
+		// are deliberate. After, because an unauthenticated request must not be
+		// able to consume an in-flight slot — that would make shedding a denial-
+		// of-service amplifier rather than a defence. Before the body read,
+		// because a shed request should cost as close to nothing as the
+		// contract permits, which is 09 §1's argument applied one stage over.
+		//
+		// The class comes from the principal alone. Classification also keys on
+		// the logical model, which is not known until the body is parsed — and
+		// paying that parse to decide whether to shed would defeat the point.
+		// A principal-only class is the coarser of the two and the right one
+		// here: priority ordering needs interactive-vs-batch, not per-model
+		// precision.
+		ticket, cerr := s.admit(r, principal)
+		if cerr != nil {
+			writeError(w, r, cerr)
+			return
+		}
+		// Release is nil-safe, so this one line is correct whether or not a
+		// shedder is configured. An in-flight gauge whose decrement is
+		// conditional is a gauge that leaks on the path nobody tested.
+		defer ticket.Release()
 
 		// The principal is safe to log — it identifies the caller without being
 		// the credential.
@@ -856,4 +892,39 @@ func itoa(i int) string {
 		i /= 10
 	}
 	return string(buf[pos:])
+}
+
+// admit asks the shedder whether this process can take another request.
+//
+// Returns a nil ticket and a nil error when no shedder is configured — the
+// caller's deferred Release is nil-safe, so there is no branch at the call site.
+func (s *Server) admit(r *http.Request, principal auth.Principal) (*shed.Ticket, *canonical.Error) {
+	if s.shedder == nil {
+		return nil, nil
+	}
+
+	class := s.snap.Load().Classification.Classify(principal, "").Class
+
+	// A continuation — a request already receiving bytes — is never shed. There
+	// is no such request at THIS point in the pipeline, since nothing has been
+	// sent yet; the distinction exists so the shedder's priority ordering is
+	// stated where it is read rather than implied by which call site is missing.
+	attempt := shed.AttemptFirst
+
+	dec := s.shedder.Admit(shed.Request{
+		Class:      class,
+		Attempt:    attempt,
+		EnqueuedAt: time.Now(),
+	})
+	if dec.Admitted {
+		return dec.Ticket, nil
+	}
+
+	obs.Logger(r.Context()).Warn("request shed",
+		"reason", string(dec.Reason),
+		"class", class,
+		"in_flight", dec.Load.InFlight,
+		"standing_delay_ms", dec.Load.StandingDelay.Milliseconds(),
+	)
+	return nil, dec.Err
 }
