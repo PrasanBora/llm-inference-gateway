@@ -2,7 +2,10 @@
 
 ## Status
 
-**Accepted** — Phase 0.
+**Accepted** — Phase 0. Amended by
+[ADR-0017](0017-cold-start-unready-and-persisted-lkg.md), which adds a persisted
+last-known-good snapshot and settles the cold-start posture this ADR left
+ambiguous. The propagation model below is unchanged.
 
 ## Context
 
@@ -124,6 +127,8 @@ this interval toward per-request reads.
 
 ## Links
 
+- Amended by: [ADR-0017](0017-cold-start-unready-and-persisted-lkg.md) — persists
+  the last-known-good snapshot and settles the cold-start posture.
 - Related ADRs: [ADR-0008](0008-routing-as-configuration.md) (routing policy is the
   primary config being propagated); [ADR-0002](0002-stateless-request-path.md)
   (config is external state, snapshotted locally); [ADR-0006](0006-token-aware-rate-limiting.md)

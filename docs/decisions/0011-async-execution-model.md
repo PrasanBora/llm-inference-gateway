@@ -2,7 +2,10 @@
 
 ## Status
 
-**Accepted** — Phase 0.
+**Accepted** — Phase 0. Partially superseded by
+[ADR-0015](0015-go-for-request-path.md), which resolves this ADR's open
+virtual-thread question in favour of goroutines. The execution model and the
+stage contract below are otherwise unchanged and remain in force.
 
 ## Context
 
@@ -107,6 +110,8 @@ unbounded.
 
 ## Links
 
+- Partially superseded by: [ADR-0015](0015-go-for-request-path.md) — adopts
+  goroutines, closing the virtual-thread question left open in Alternative B.
 - Related ADRs: [ADR-0002](0002-stateless-request-path.md) (statelessness makes
   instances disposable, so per-instance concurrency density matters);
   [ADR-0012](0012-absolute-deadline-propagation.md) (deadlines ride the async

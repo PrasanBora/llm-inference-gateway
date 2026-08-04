@@ -1,0 +1,157 @@
+name: Bug report
+description: Something behaves differently from what the docs say it should.
+title: "bug: "
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for reporting.
+
+        **Not here:** anything security-related — use
+        [GitHub Security Advisories](https://github.com/PrasanBora/llm-inference-gateway/security/advisories/new)
+        instead (see [SECURITY.md](../../SECURITY.md)).
+
+        **Worth checking first:** [docs/api-guide.md §10](../../docs/api-guide.md)
+        and [docs/operator-guide.md §5](../../docs/operator-guide.md) list the
+        places where the design docs describe behavior the code does not
+        implement yet. If your bug is on one of those lists, say so — it is
+        still useful to hear that it bit someone, and it moves the priority.
+
+  - type: textarea
+    id: expected
+    attributes:
+      label: What you expected
+      description: >-
+        Cite the doc section or the code comment that led you to expect it, if
+        you can. "The spec says X" is a much stronger report than "I thought X".
+      placeholder: |
+        docs/05-api-specification.md §6.3 says usage.estimated_cost is present
+        on every response, so I expected to be able to read it after a
+        cache miss.
+    validations:
+      required: true
+
+  - type: textarea
+    id: actual
+    attributes:
+      label: What actually happened
+    validations:
+      required: true
+
+  - type: textarea
+    id: reproduce
+    attributes:
+      label: How to reproduce
+      description: >-
+        The gateway runs fully offline against the mock provider, so the most
+        useful report is one that reproduces there. `make run-mock &` then
+        `make run`, with the anthropic provider pointed at
+        `base_url: http://localhost:9090`.
+      placeholder: |
+        1. make run-mock &
+        2. make run
+        3. curl -s localhost:8080/v1/chat/completions \
+             -H 'Authorization: Bearer glw_local_dev_key' \
+             -d '{"model":"chat-default","messages":[{"role":"user","content":"hi"}]}'
+      render: shell
+    validations:
+      required: true
+
+  - type: input
+    id: request-id
+    attributes:
+      label: request_id
+      description: >-
+        The `request_id` the gateway returned — in the `X-Request-Id` response
+        header, in `gateway.request_id`, and in the error envelope. It is the
+        join key across every log, span, and metric for that request, so it is
+        the single most useful thing in this form.
+      placeholder: req_9f2c4a1b...
+
+  - type: textarea
+    id: gateway-meta
+    attributes:
+      label: The `gateway` metadata block
+      description: >-
+        Paste it whole if you have it. `attempts` and `degradations` are usually
+        where the answer is. Redact prompt content.
+      render: json
+
+  - type: textarea
+    id: logs
+    attributes:
+      label: Relevant log lines
+      description: >-
+        Filtered to your `request_id` if possible. The gateway logs JSON on
+        stdout. `request failed` carries a `cause` field with the full
+        server-side error chain, which is deliberately absent from the response
+        body — it is usually the decisive line. Redact anything sensitive.
+      render: shell
+
+  - type: dropdown
+    id: area
+    attributes:
+      label: Which area
+      description: Best guess is fine.
+      options:
+        - "ingress / HTTP / SSE"
+        - "canonical contract (request, response, errors, stream events)"
+        - "provider adapter (anthropic / openai / gemini)"
+        - "routing engine"
+        - "cache — exact tier"
+        - "cache — semantic tier"
+        - "rate limiter / budgets"
+        - "reliability (retry, breaker, failover)"
+        - "config loading / hot reload"
+        - "observability (logs, metrics, traces)"
+        - "build, CI, or docs"
+        - "not sure"
+    validations:
+      required: true
+
+  - type: textarea
+    id: config
+    attributes:
+      label: Relevant configuration
+      description: >-
+        The parts of your `gateway.yaml` that matter. **Never paste a
+        credential** — this file references them by env-var name only, and if
+        yours does not, that is itself the bug.
+      render: yaml
+
+  - type: input
+    id: version
+    attributes:
+      label: Version
+      description: >-
+        The `version` field from `GET /health`, or the commit SHA. The gateway
+        also logs it on startup in the `gateway listening` line.
+    validations:
+      required: true
+
+  - type: dropdown
+    id: how-run
+    attributes:
+      label: How is it running
+      options:
+        - "make run (local binary)"
+        - "make up (docker-compose)"
+        - "container image, elsewhere"
+        - "go test"
+    validations:
+      required: true
+
+  - type: checkboxes
+    id: checks
+    attributes:
+      label: Before submitting
+      options:
+        - label: >-
+            I have not included any credential, API key, or prompt content I
+            would not want public.
+          required: true
+        - label: >-
+            I checked whether this is one of the known gaps listed in
+            docs/api-guide.md §10 or docs/operator-guide.md §5.
+          required: true

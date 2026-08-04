@@ -1,0 +1,218 @@
+name: Provider adapter
+description: Propose or claim a new provider adapter. The best first contribution here.
+title: "adapter: "
+labels: ["adapter", "good first issue"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        **This is the contribution surface the project deliberately makes cheap.**
+
+        The adapter interface is four methods
+        ([`internal/provider/adapter.go`](../../internal/provider/adapter.go)),
+        there are three worked examples to copy, and a conformance suite that
+        tells you exactly what you got wrong. Adding a provider should be one
+        package, one entry in a registry switch, and about forty lines in a test
+        file.
+
+        Read [docs/provider-onboarding.md](../../docs/provider-onboarding.md)
+        before filling this in — it walks the build order, lists what the
+        conformance suite checks, and catalogues the traps all three existing
+        adapters hit.
+
+        **Open this issue before you start**, so nobody duplicates the work and
+        so the awkward parts of your provider get discussed while they are still
+        cheap to change.
+
+  - type: input
+    id: provider
+    attributes:
+      label: Provider
+      description: The vendor or service, and a link to its API reference.
+      placeholder: "Mistral — https://docs.mistral.ai/api/"
+    validations:
+      required: true
+
+  - type: input
+    id: provider-name
+    attributes:
+      label: Proposed `ProviderName`
+      description: >-
+        The stable identifier used in routing config, telemetry, and the
+        `gateway.served_by` block. Lowercase, no spaces. It must equal what
+        `Adapter.Name()` returns and what each `ModelCapabilities.Provider`
+        declares — conformance checks both.
+      placeholder: mistral
+    validations:
+      required: true
+
+  - type: textarea
+    id: models
+    attributes:
+      label: Models and their declared capabilities
+      description: >-
+        One row per concrete model. Declare every capability explicitly,
+        including the false ones — an omitted key reads as false and hides the
+        fact that you considered it.
+
+        The vocabulary is `streaming`, `tools`, `parallel_tool_calls`,
+        `json_mode`, `json_schema`, `vision`, `audio_input`, `seed`,
+        `prompt_caching`, `logprobs`, `sampling_params`.
+      value: |
+        | model | max_context | max_output | max_stop_sequences | true | explicitly false |
+        |---|---|---|---|---|---|
+        |  |  |  |  |  |  |
+    validations:
+      required: true
+
+  - type: dropdown
+    id: system-prompt
+    attributes:
+      label: System prompt style
+      description: >-
+        How this provider carries the system prompt. The adapter absorbs the
+        difference; the caller always sends a `system`-role message.
+      options:
+        - "message_role — a message with role `system`"
+        - "top_level_param — a separate top-level request field"
+        - "system_instruction — a distinct instruction object"
+    validations:
+      required: true
+
+  - type: dropdown
+    id: sampling
+    attributes:
+      label: Does this provider accept `temperature` / `top_p`?
+      description: >-
+        This decides `CapSamplingParams`, and getting it wrong is the single
+        most common declaration bug. Some current frontier models **reject**
+        these parameters rather than ignoring them, which turns a working
+        request into a hard 400. Test it against the live API before answering.
+      options:
+        - "Accepts them — declare sampling_params true"
+        - "Rejects them — declare sampling_params false"
+        - "Ignores them silently — declare false and say so below"
+        - "Varies by model"
+        - "Not tested yet"
+    validations:
+      required: true
+
+  - type: textarea
+    id: tool-results
+    attributes:
+      label: How does a tool result go back on the next turn?
+      description: >-
+        The axis on which providers diverge most, and the one a single-turn test
+        cannot catch. Canonical uses a dedicated `tool` role correlated by
+        `tool_call_id`. Which shape does yours use — a dedicated role, a result
+        block inside a user turn, or a response part keyed by function *name*
+        with no id in the protocol at all? If it is the third, the adapter has
+        to recover the name from the conversation, and
+        `tool_result_round_trip` in the conformance suite is what will tell you
+        whether you did.
+    validations:
+      required: true
+
+  - type: textarea
+    id: streaming
+    attributes:
+      label: Streaming shape
+      description: |
+        Answer these four; they are where adapters actually go wrong.
+
+        - Is it SSE? Can `internal/provider/sse` decode the framing, or does it need something else?
+        - Is there a terminal sentinel or terminal event, or is termination decided at EOF from accumulated state?
+        - Are tool-call arguments fragmented across chunks, and if so what correlates the fragments — an index, an id, something else?
+        - Is there an opt-in required to get usage on a stream? (OpenAI needs `stream_options.include_usage`; Gemini needs `?alt=sse`. Look before concluding usage is unavailable.)
+    validations:
+      required: true
+
+  - type: textarea
+    id: usage
+    attributes:
+      label: Token accounting
+      description: |
+        Name the exact upstream fields, and answer the question that most often
+        gets reversed:
+
+        **Does the completion-token count already include reasoning/thinking
+        tokens, or must they be added?** OpenAI's `completion_tokens` already
+        includes them; Gemini's `candidatesTokenCount` excludes
+        `thoughtsTokenCount` and the adapter adds it. Getting this backwards
+        under-reports spend on every reasoning request, invisibly, until a
+        reconciliation against the invoice.
+
+        Also: does it report a total, or must it be computed? And what is the
+        cached-prompt-tokens field called?
+    validations:
+      required: true
+
+  - type: textarea
+    id: errors
+    attributes:
+      label: Error shapes
+      description: >-
+        Anything that does not fit the usual status mapping. In particular:
+        which status does this provider use for saturation? Is there a
+        body-level code that distinguishes "slow down" from "your account is out
+        of credit" — the way OpenAI's `insufficient_quota` rides on a 429? Does
+        a safety block arrive as an error, or as a 200 with no content the way
+        Gemini's does? Is `Retry-After` a number of seconds or an HTTP date?
+
+  - type: textarea
+    id: awkward
+    attributes:
+      label: Anything that does not fit the canonical model
+      description: >-
+        Say it now rather than discovering it in review. Restricted JSON Schema
+        dialects, refusal to fetch a caller-supplied media URL, a stop-sequence
+        limit that differs from everyone else's, a capability that exists but is
+        not in the canonical enumeration. If the answer is "the canonical model
+        needs a new field", that is a design discussion and it should happen
+        before the code.
+
+  - type: dropdown
+    id: sdk
+    attributes:
+      label: Vendor SDK or hand-rolled HTTP?
+      description: >-
+        Hand-rolled is the better default — the wire types stay in `wire.go`
+        where you can see exactly what leaves the process, and there is no risk
+        of an SDK retrying behind your back. If you use an SDK, you **must**
+        disable its retries: an adapter that retries on its own violates the
+        adapters-classify-they-do-not-decide rule, and conformance measures it by
+        asserting exactly one upstream call per request.
+      options:
+        - "Hand-rolled net/http (copy openai/ or gemini/)"
+        - "Vendor SDK, with retries pinned to zero (copy anthropic/)"
+    validations:
+      required: true
+
+  - type: checkboxes
+    id: plan
+    attributes:
+      label: Are you planning to implement it?
+      options:
+        - label: "Yes, I intend to open the PR."
+        - label: "I am proposing it; someone else is welcome to pick it up."
+
+  - type: checkboxes
+    id: checks
+    attributes:
+      label: Before submitting
+      options:
+        - label: >-
+            I read docs/provider-onboarding.md, including §5 (the traps).
+          required: true
+        - label: >-
+            I understand the adapter must extend test/mockprovider with this
+            provider's wire format and every Behavior the conformance suite
+            drives, and must be registered as a Subject in
+            internal/provider/conformance/adapters_test.go — including in
+            TestEveryAdapterServesTheSameCanonicalRequest.
+          required: true
+        - label: >-
+            I understand that no vendor type, field name, or stop-reason
+            spelling may escape the adapter package, and that the conformance
+            suite checks this mechanically.
+          required: true

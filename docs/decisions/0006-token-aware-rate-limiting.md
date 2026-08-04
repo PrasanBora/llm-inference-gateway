@@ -2,7 +2,10 @@
 
 ## Status
 
-**Accepted** — Phase 0.
+**Accepted** — Phase 0. Extended by
+[ADR-0016](0016-two-phase-token-estimation.md), which refines this ADR's
+reserve → settle cycle into gate → reserve → settle. The decision below is
+unchanged.
 
 ## Context
 
@@ -133,6 +136,8 @@ estimation, not abandoning reserve/settle.
 
 ## Links
 
+- Extended by: [ADR-0016](0016-two-phase-token-estimation.md) — refines
+  reserve → settle into gate → reserve → settle.
 - Related ADRs: [ADR-0002](0002-stateless-request-path.md) (counters are external
   shared state); [ADR-0005](0005-redis-class-store-for-shared-state.md) (atomic
   reserve/settle relies on the store's primitives).

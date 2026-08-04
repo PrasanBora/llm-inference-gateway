@@ -1,0 +1,19 @@
+blank_issues_enabled: false
+contact_links:
+  - name: Security vulnerability
+    url: https://github.com/PrasanBora/llm-inference-gateway/security/advisories/new
+    about: >-
+      Do NOT open a public issue for anything security-related. Report it
+      privately through GitHub Security Advisories. See SECURITY.md.
+  - name: Design question or disagreement
+    url: https://github.com/PrasanBora/llm-inference-gateway/discussions
+    about: >-
+      If you think a documented decision is wrong, start here rather than in a
+      PR. Read docs/decisions/ first — the argument and the rejected
+      alternatives are probably already written down.
+  - name: Glossary
+    url: https://github.com/PrasanBora/llm-inference-gateway/blob/main/docs/glossary.md
+    about: >-
+      Terms that mean something specific here — canonical form, principal,
+      reserve/settle, the candidate funnel, the degradation ladder, fail-open vs
+      fail-closed.

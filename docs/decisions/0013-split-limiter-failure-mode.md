@@ -108,7 +108,9 @@ grows and the classification would need revisiting.
 - Related ADRs: [ADR-0006](0006-token-aware-rate-limiting.md) (what is being
   limited); [ADR-0005](0005-redis-class-store-for-shared-state.md) (the store whose
   outage triggers this decision); [ADR-0002](0002-stateless-request-path.md)
-  (local fallback buckets are per-instance).
+  (local fallback buckets are per-instance);
+  [ADR-0016](0016-two-phase-token-estimation.md) (the fail-closed posture decided
+  here is what makes an imprecise reservation unacceptable there).
 - Design docs: [09-rate-limiter §7](../09-rate-limiter.md),
   [04-system-design §9.4, §11.4](../04-system-design.md),
   [14-security](../14-security.md) (cost-exhaustion as an attack surface).

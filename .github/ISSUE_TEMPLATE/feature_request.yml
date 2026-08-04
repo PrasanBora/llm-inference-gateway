@@ -1,0 +1,134 @@
+name: Feature request
+description: Propose a capability the gateway does not have.
+title: "feat: "
+labels: ["enhancement"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Before you write this: **the default answer is no, and the burden of
+        proof is on the feature.**
+
+        That is not hostility, it is
+        [README §4](../../README.md#4-non-goals) — explicit non-goals are what
+        keep this project from accreting scope until it becomes the thing it was
+        built to replace. A proposal that does not serve one of the ten goals in
+        [README §3](../../README.md#3-goals) will be declined even if the code
+        would be good.
+
+        Two other things worth knowing:
+
+        - **Design before code.** If this changes a documented decision, the
+          docs and the ADR log change first. A PR that quietly contradicts a
+          design doc gets asked to reconcile them.
+        - **A gap in the design is itself a valuable contribution.** If you
+          found a place where the design set is contradictory, ambiguous, or
+          silent, open that as an issue rather than working around it in code.
+          ADR-0016 and ADR-0017 both exist because someone did exactly that.
+
+  - type: textarea
+    id: problem
+    attributes:
+      label: The problem
+      description: >-
+        Describe the operational pain, not the solution. What breaks today, for
+        whom, and how often? The strongest proposals read like a description of
+        someone's on-call history.
+    validations:
+      required: true
+
+  - type: dropdown
+    id: goal
+    attributes:
+      label: Which goal does this serve
+      description: From README §3. If none of them, say so in the next field and argue it.
+      multiple: true
+      options:
+        - "G1 — Provider abstraction"
+        - "G2 — Intelligent routing"
+        - "G3 — High availability"
+        - "G4 — Semantic caching"
+        - "G5 — Cost optimization and attribution"
+        - "G6 — Token-aware rate limiting"
+        - "G7 — First-class observability"
+        - "G8 — Correct streaming"
+        - "G9 — Reliability primitives"
+        - "G10 — Operability"
+        - "None of these"
+    validations:
+      required: true
+
+  - type: textarea
+    id: proposal
+    attributes:
+      label: What you are proposing
+      description: >-
+        Be concrete about the surface it adds: a config key, a request field, an
+        endpoint, a metric. Anything that lands on the caller-facing contract is
+        a much bigger commitment than anything that does not.
+    validations:
+      required: true
+
+  - type: textarea
+    id: non-goals
+    attributes:
+      label: Does this cross a stated non-goal?
+      description: >-
+        README §4 rules out being a model, a prompt framework, an application, a
+        vector database, a billing system, an eval platform, and a
+        general-purpose API gateway. If your proposal touches one of those,
+        address it directly rather than hoping nobody notices.
+
+  - type: textarea
+    id: alternatives
+    attributes:
+      label: Alternatives you considered
+      description: >-
+        Including "do nothing" and "solve it in the calling application". An
+        alternative with only cons was never a real alternative — present each
+        honestly. This section is what an ADR would be built from.
+    validations:
+      required: true
+
+  - type: textarea
+    id: costs
+    attributes:
+      label: What it costs
+      description: >-
+        Every design document in this project names what is being given up, not
+        just what is gained — a design with no stated costs is a design that has
+        not been thought through. Latency on the request path? Operational
+        surface? A new hard dependency? Cardinality? Config that can silently
+        invert a safety posture?
+    validations:
+      required: true
+
+  - type: dropdown
+    id: contract-impact
+    attributes:
+      label: Does this change the caller-facing contract?
+      description: >-
+        See docs/05-api-specification.md §9 for what counts as breaking. Adding a
+        value to a closed enumeration — finish_reason, or the error code set —
+        is breaking. Adding a capability is not.
+      options:
+        - "No — internal only"
+        - "Yes, additively (new optional field, new capability, new metric)"
+        - "Yes, breaking (new value in a closed enum, changed semantics)"
+        - "Not sure"
+    validations:
+      required: true
+
+  - type: checkboxes
+    id: checks
+    attributes:
+      label: Before submitting
+      options:
+        - label: >-
+            I read README §3 (Goals) and §4 (Non-Goals).
+          required: true
+        - label: >-
+            I checked docs/decisions/ for an ADR that already settled this. If
+            one exists and I disagree with it, I said so and engaged with its
+            argument rather than restating the alternative it rejected.
+          required: true
