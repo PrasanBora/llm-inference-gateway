@@ -53,9 +53,22 @@ func NewMemorySink(dims ...Dimension) *MemorySink {
 // to memory, and a test double that cannot fail is what makes a test that
 // asserts on drops unambiguous.
 func (m *MemorySink) Write(_ context.Context, batch []Record) error {
+	// The append and the aggregation happen under ONE lock, so the two views
+	// this sink deliberately keeps together are never observably out of step.
+	//
+	// Releasing the lock between them was a real defect: it left a window in
+	// which Records() reported a record that Spend() had not yet counted, so a
+	// reader that polled the raw stream and then queried the aggregate could
+	// see a total that was already stale. The failure is rare, silent, and
+	// always an UNDERCOUNT — which is the shape of bug that gets attributed to
+	// a missing record rather than to a race.
+	//
+	// Aggregator has its own lock and never calls back into this sink, so
+	// nesting is safe; and this runs on the emitter's goroutine, off the
+	// request path, so the extra hold costs nothing a caller can perceive.
 	m.mu.Lock()
+	defer m.mu.Unlock()
 	m.records = append(m.records, batch...)
-	m.mu.Unlock()
 	for _, r := range batch {
 		m.agg.Add(r)
 	}

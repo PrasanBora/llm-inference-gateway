@@ -28,12 +28,22 @@ const (
 	CodePermissionDenied      Code = "permission_denied"
 	CodeInvalidRequest        Code = "invalid_request"
 	CodeCapabilityUnsupported Code = "capability_unsupported"
-	CodeRateLimited           Code = "rate_limited"
-	CodeBudgetExceeded        Code = "budget_exceeded"
-	CodeProviderUnavailable   Code = "provider_unavailable"
-	CodeTimeout               Code = "timeout"
-	CodeContentFiltered       Code = "content_filtered"
-	CodeInternal              Code = "internal"
+
+	// CodeContextLength is a request that is well-formed but too long for the
+	// target's context window (06 §7.1).
+	//
+	// It is separate from InvalidRequest because the caller's correct action is
+	// different and specific: shorten the prompt, or ask for a larger-context
+	// model. "Invalid request" sends them looking for a schema error they will
+	// not find. It is also the one 4xx that may legitimately FAIL OVER — to a
+	// model with a bigger window — which no other non-retryable code does.
+	CodeContextLength       Code = "context_length"
+	CodeRateLimited         Code = "rate_limited"
+	CodeBudgetExceeded      Code = "budget_exceeded"
+	CodeProviderUnavailable Code = "provider_unavailable"
+	CodeTimeout             Code = "timeout"
+	CodeContentFiltered     Code = "content_filtered"
+	CodeInternal            Code = "internal"
 )
 
 // codeDefaults holds the contract-defined HTTP status and retryability for each
@@ -49,12 +59,17 @@ var codeDefaults = map[Code]struct {
 	CodePermissionDenied:      {http.StatusForbidden, false},
 	CodeInvalidRequest:        {http.StatusBadRequest, false},
 	CodeCapabilityUnsupported: {http.StatusUnprocessableEntity, false},
-	CodeRateLimited:           {http.StatusTooManyRequests, true},
-	CodeBudgetExceeded:        {http.StatusTooManyRequests, false},
-	CodeProviderUnavailable:   {http.StatusServiceUnavailable, true},
-	CodeTimeout:               {http.StatusGatewayTimeout, true},
-	CodeContentFiltered:       {http.StatusUnprocessableEntity, false},
-	CodeInternal:              {http.StatusInternalServerError, false},
+	// 413 rather than 422: the request is semantically valid and simply too
+	// large, which is exactly what "Content Too Large" means. Not retryable —
+	// the same prompt will not fit on a retry — though routing may still reach
+	// a larger-context candidate, which is a failover and not a retry.
+	CodeContextLength:       {http.StatusRequestEntityTooLarge, false},
+	CodeRateLimited:         {http.StatusTooManyRequests, true},
+	CodeBudgetExceeded:      {http.StatusTooManyRequests, false},
+	CodeProviderUnavailable: {http.StatusServiceUnavailable, true},
+	CodeTimeout:             {http.StatusGatewayTimeout, true},
+	CodeContentFiltered:     {http.StatusUnprocessableEntity, false},
+	CodeInternal:            {http.StatusInternalServerError, false},
 }
 
 // Error is the canonical error. It implements Go's error interface so it can

@@ -743,14 +743,27 @@ func ReportUsage(u *usageMetadata) canonical.Usage {
 	if u == nil {
 		return canonical.Usage{}
 	}
+	// Thought tokens are reported in their OWN field rather than added into
+	// CandidatesTokenCount.
+	//
+	// They used to be folded in, because a bill that omitted them was wrong and
+	// the canonical record had nowhere else to put them — the lesser of two
+	// inaccuracies, recorded as such. ADR-0018 removed the choice: the caller
+	// now sees delivered output and billed deliberation as the two distinct
+	// facts they are, and neither number has to stand in for the other.
+	thoughts := u.ThoughtsTokenCount
 	out := canonical.Usage{
 		PromptTokens:     u.PromptTokenCount,
-		CompletionTokens: u.CandidatesTokenCount + u.ThoughtsTokenCount,
+		CompletionTokens: u.CandidatesTokenCount,
 		TotalTokens:      u.TotalTokenCount,
 		CachedTokens:     u.CachedContentTokenCount,
+		ReasoningTokens:  &thoughts,
+		TokenSource:      canonical.TokenSourceProvider,
 	}
 	if out.TotalTokens == 0 {
-		out.TotalTokens = out.PromptTokens + out.CompletionTokens
+		// The total must still include what was BILLED, not merely what was
+		// delivered — this is the arithmetic the fold was protecting.
+		out.TotalTokens = out.PromptTokens + out.CompletionTokens + thoughts
 	}
 	return out
 }

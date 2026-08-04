@@ -187,9 +187,18 @@ func run() error {
 		Ready:     func() bool { return !draining.Load() },
 	})
 
+	// TLS is rendered BEFORE the listener binds, so a missing certificate is a
+	// startup failure rather than a handshake failure the first client
+	// discovers.
+	tlsConfig, err := cfg.Server.TLS.TLSConfig()
+	if err != nil {
+		return err
+	}
+
 	httpServer := &http.Server{
-		Addr:    cfg.Server.Addr,
-		Handler: srv.Handler(),
+		Addr:      cfg.Server.Addr,
+		Handler:   srv.Handler(),
+		TLSConfig: tlsConfig,
 
 		// No WriteTimeout: it would cap a legitimate long-running stream at a
 		// fixed wall-clock bound regardless of activity. Stream liveness is
@@ -222,15 +231,39 @@ func run() error {
 
 	errCh := make(chan error, 1)
 	go func() {
+		// The transport mode is logged explicitly, including when it is
+		// plaintext. A gateway that carries every prompt and every credential
+		// in the organization should never leave "is this encrypted?" to be
+		// inferred from the absence of a log line (14 §7).
+		transport := "plaintext"
+		switch {
+		case tlsConfig != nil && cfg.Server.TLS.ClientCAFile != "":
+			transport = "tls+mtls"
+		case tlsConfig != nil:
+			transport = "tls"
+		}
+
 		log.Info("gateway listening",
 			"addr", cfg.Server.Addr,
+			"transport", transport,
 			"version", ingress.Version,
 			"policy_version", cfg.Version,
 			"providers", len(cfg.Providers),
 			"logical_models", len(cfg.Models),
 		)
-		if err := httpServer.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
-			errCh <- err
+
+		// ListenAndServeTLS takes empty paths because the certificate is
+		// already loaded into TLSConfig above — passing them again would read
+		// the files a second time and could pick up a DIFFERENT certificate
+		// than the one validated at startup.
+		var serveErr error
+		if tlsConfig != nil {
+			serveErr = httpServer.ListenAndServeTLS("", "")
+		} else {
+			serveErr = httpServer.ListenAndServe()
+		}
+		if serveErr != nil && !errors.Is(serveErr, http.ErrServerClosed) {
+			errCh <- serveErr
 		}
 	}()
 

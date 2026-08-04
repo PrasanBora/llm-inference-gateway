@@ -10,6 +10,8 @@
 package config
 
 import (
+	"crypto/tls"
+	"crypto/x509"
 	"fmt"
 	"os"
 	"strings"
@@ -86,6 +88,54 @@ type Server struct {
 	StreamTimeouts StreamTimeouts `yaml:"stream_timeouts"`
 
 	ShutdownGrace time.Duration `yaml:"shutdown_grace"`
+
+	// TLS terminates transport encryption at the gateway (14 §7).
+	TLS TLS `yaml:"tls"`
+}
+
+// TLS configures in-transit encryption for the inbound listener (14 §7).
+//
+// It is OPT-IN, and that default deserves its argument rather than an apology.
+// A gateway is commonly deployed behind a mesh sidecar or an ingress controller
+// that already terminates TLS, and forcing a second termination there would
+// either require every operator to mint a certificate they do not need or,
+// worse, encourage a self-signed default that trains people to skip
+// verification. Requiring the operator to say "terminate here" keeps the
+// decision visible.
+//
+// What is NOT optional is that plaintext be a deliberate choice. A deployment
+// with this block absent should be one where something else is doing the job —
+// and the startup log says which mode is in force so that assumption is
+// checkable rather than assumed.
+type TLS struct {
+	// Enabled turns on TLS termination at this listener.
+	Enabled bool `yaml:"enabled"`
+
+	// CertFile and KeyFile are PEM paths. Both are required when Enabled.
+	//
+	// Paths rather than inline material: a private key in a config file is a
+	// private key in version control, in a ConfigMap, and in every log that ever
+	// dumps configuration (ADR-0009, 14 §6.1).
+	CertFile string `yaml:"cert_file"`
+	KeyFile  string `yaml:"key_file"`
+
+	// MinVersion is the lowest TLS version accepted, as "1.2" or "1.3".
+	// Empty means 1.3.
+	//
+	// 1.3 is the default rather than 1.2 because this is a NEW service with no
+	// legacy clients to accommodate: the compatibility argument that keeps 1.2
+	// alive elsewhere does not apply, and starting at the weaker setting would
+	// mean nobody ever raises it.
+	MinVersion string `yaml:"min_version"`
+
+	// ClientCAFile enables mutual TLS: when set, a client must present a
+	// certificate signed by this CA.
+	//
+	// It AUGMENTS API-key authentication rather than replacing it. A client
+	// certificate proves which machine is calling; the API key resolves which
+	// principal is calling, and the principal is what every quota, budget, and
+	// cache scope in this gateway is keyed by (14 §4).
+	ClientCAFile string `yaml:"client_ca_file"`
 }
 
 // StreamTimeouts are the three distinct stream deadlines (10 §9). They are
@@ -375,6 +425,9 @@ func (c Config) Validate() error {
 	if err := c.Classification.Validate(); err != nil {
 		return err
 	}
+	if err := c.Server.TLS.validate(); err != nil {
+		return err
+	}
 
 	// A semantic safe_class that no rule ever assigns is a tier that is on,
 	// configured, calibrated — and permanently inert. That failure is invisible
@@ -433,3 +486,79 @@ func (s *Snapshot) Load() *Config { return s.v.Load() }
 
 // Store atomically swaps in a new configuration.
 func (s *Snapshot) Store(c Config) { s.v.Store(&c) }
+
+// validate rejects a TLS block that would fail at bind rather than at load.
+//
+// The distinction matters operationally: a config error caught here fails the
+// process at startup with a message naming the file, while the same error caught
+// at bind fails it after the health endpoints have already been advertised — so
+// an orchestrator may have routed traffic at it first.
+func (t TLS) validate() error {
+	if !t.Enabled {
+		// A cert configured but not enabled is almost always a half-finished
+		// rollout, and silently serving plaintext from it is the worst way to
+		// find that out.
+		if t.CertFile != "" || t.KeyFile != "" || t.ClientCAFile != "" {
+			return fmt.Errorf("server.tls has cert/key/client_ca set but enabled is false; " +
+				"the listener would serve plaintext")
+		}
+		return nil
+	}
+	if t.CertFile == "" || t.KeyFile == "" {
+		return fmt.Errorf("server.tls.enabled is true but cert_file and key_file are not both set")
+	}
+	switch t.MinVersion {
+	case "", "1.3", "1.2":
+	default:
+		return fmt.Errorf("server.tls.min_version %q is not one of \"1.2\", \"1.3\"", t.MinVersion)
+	}
+	return nil
+}
+
+// TLSConfig renders the crypto/tls configuration, or nil when TLS is off.
+//
+// It reads the certificate and the client CA from disk, so a missing or
+// unreadable file is an error HERE — at startup — rather than a handshake
+// failure discovered by the first client.
+func (t TLS) TLSConfig() (*tls.Config, error) {
+	if !t.Enabled {
+		return nil, nil
+	}
+
+	cert, err := tls.LoadX509KeyPair(t.CertFile, t.KeyFile)
+	if err != nil {
+		return nil, fmt.Errorf("server.tls: load key pair: %w", err)
+	}
+
+	min := uint16(tls.VersionTLS13)
+	if t.MinVersion == "1.2" {
+		min = tls.VersionTLS12
+	}
+
+	cfg := &tls.Config{
+		Certificates: []tls.Certificate{cert},
+		MinVersion:   min,
+	}
+
+	if t.ClientCAFile == "" {
+		return cfg, nil
+	}
+
+	pem, err := os.ReadFile(t.ClientCAFile)
+	if err != nil {
+		return nil, fmt.Errorf("server.tls: read client CA: %w", err)
+	}
+	pool := x509.NewCertPool()
+	if !pool.AppendCertsFromPEM(pem) {
+		// A CA file that parsed to nothing would produce a pool that verifies
+		// no client at all, which presents as a total outage with a confusing
+		// message. Refusing here names the actual problem.
+		return nil, fmt.Errorf("server.tls: client CA file %q contains no certificates", t.ClientCAFile)
+	}
+	cfg.ClientCAs = pool
+	// RequireAndVerifyClientCert, not VerifyClientCertIfGiven: a mutual-TLS
+	// setting that accepts an absent certificate is not mutual TLS, it is a
+	// suggestion.
+	cfg.ClientAuth = tls.RequireAndVerifyClientCert
+	return cfg, nil
+}

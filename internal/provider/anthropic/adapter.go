@@ -549,6 +549,10 @@ func ReportUsage(msg *sdk.Message) canonical.Usage {
 		CompletionTokens: out,
 		TotalTokens:      in + out,
 		CachedTokens:     int(msg.Usage.CacheReadInputTokens),
+		// The whole record came from the provider's own usage block, so the
+		// strongest provenance available applies (06 §5.6). Nothing here falls
+		// back to a local count, which is what makes that claim safe.
+		TokenSource: canonical.TokenSourceProvider,
 	}
 }
 

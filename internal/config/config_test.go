@@ -1,6 +1,14 @@
 package config
 
 import (
+	"crypto/ecdsa"
+	"crypto/elliptic"
+	"crypto/rand"
+	"crypto/tls"
+	"crypto/x509"
+	"crypto/x509/pkix"
+	"encoding/pem"
+	"math/big"
 	"os"
 	"path/filepath"
 	"testing"
@@ -245,4 +253,162 @@ func TestExampleClassificationAssignsTheClassItDocuments(t *testing.T) {
 	if !hs.HighStakes {
 		t.Errorf("verdict = %+v, want high_stakes for a billing workload", hs)
 	}
+}
+
+// --- TLS ---------------------------------------------------------------
+
+// TestTLSValidationCatchesHalfFinishedRollouts covers the failure mode that a
+// bind-time check would miss: a config that LOOKS configured for TLS and
+// silently serves plaintext.
+func TestTLSValidationCatchesHalfFinishedRollouts(t *testing.T) {
+	tests := []struct {
+		name string
+		tls  TLS
+		ok   bool
+	}{
+		{name: "absent is legal — something else may terminate", tls: TLS{}, ok: true},
+		{
+			name: "enabled with a key pair",
+			tls:  TLS{Enabled: true, CertFile: "c.pem", KeyFile: "k.pem"},
+			ok:   true,
+		},
+		{
+			name: "cert set but not enabled would serve plaintext",
+			tls:  TLS{CertFile: "c.pem", KeyFile: "k.pem"},
+			ok:   false,
+		},
+		{
+			name: "enabled without a key pair cannot bind",
+			tls:  TLS{Enabled: true, CertFile: "c.pem"},
+			ok:   false,
+		},
+		{
+			name: "an unknown minimum version is a typo, not a policy",
+			tls:  TLS{Enabled: true, CertFile: "c.pem", KeyFile: "k.pem", MinVersion: "1.1"},
+			ok:   false,
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			err := tc.tls.validate()
+			if tc.ok && err != nil {
+				t.Fatalf("validate() = %v, want nil", err)
+			}
+			if !tc.ok && err == nil {
+				t.Fatal("validate() = nil, want an error")
+			}
+		})
+	}
+}
+
+// TestTLSConfigDefaultsToOneThree locks in the default. A new service has no
+// legacy clients, so the compatibility argument that keeps 1.2 alive elsewhere
+// does not apply — and a default nobody revisits is the one that ships forever.
+func TestTLSConfigDefaultsToOneThree(t *testing.T) {
+	dir := t.TempDir()
+	certPath, keyPath := writeTestKeyPair(t, dir)
+
+	cfg, err := TLS{Enabled: true, CertFile: certPath, KeyFile: keyPath}.TLSConfig()
+	if err != nil {
+		t.Fatalf("TLSConfig: %v", err)
+	}
+	if cfg.MinVersion != tls.VersionTLS13 {
+		t.Errorf("min version = %#x, want TLS 1.3", cfg.MinVersion)
+	}
+	if cfg.ClientAuth != tls.NoClientCert {
+		t.Errorf("client auth = %v with no CA configured, want none", cfg.ClientAuth)
+	}
+
+	// And 1.2 is reachable when a deployment genuinely needs it.
+	cfg12, err := TLS{
+		Enabled: true, CertFile: certPath, KeyFile: keyPath, MinVersion: "1.2",
+	}.TLSConfig()
+	if err != nil {
+		t.Fatalf("TLSConfig(1.2): %v", err)
+	}
+	if cfg12.MinVersion != tls.VersionTLS12 {
+		t.Errorf("min version = %#x, want TLS 1.2", cfg12.MinVersion)
+	}
+}
+
+// TestMutualTLSRequiresAndVerifies is the property that separates mutual TLS
+// from a suggestion: a setting that accepts an absent client certificate is not
+// mutual authentication.
+func TestMutualTLSRequiresAndVerifies(t *testing.T) {
+	dir := t.TempDir()
+	certPath, keyPath := writeTestKeyPair(t, dir)
+
+	cfg, err := TLS{
+		Enabled: true, CertFile: certPath, KeyFile: keyPath, ClientCAFile: certPath,
+	}.TLSConfig()
+	if err != nil {
+		t.Fatalf("TLSConfig: %v", err)
+	}
+	if cfg.ClientAuth != tls.RequireAndVerifyClientCert {
+		t.Errorf("client auth = %v, want RequireAndVerifyClientCert", cfg.ClientAuth)
+	}
+	if cfg.ClientCAs == nil {
+		t.Error("no client CA pool was built")
+	}
+}
+
+// TestAnUnparseableClientCAIsRefused guards a total outage with a confusing
+// message: a CA file that parses to nothing yields a pool that verifies no
+// client at all.
+func TestAnUnparseableClientCAIsRefused(t *testing.T) {
+	dir := t.TempDir()
+	certPath, keyPath := writeTestKeyPair(t, dir)
+
+	junk := filepath.Join(dir, "not-a-ca.pem")
+	if err := os.WriteFile(junk, []byte("this is not a certificate\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	_, err := TLS{
+		Enabled: true, CertFile: certPath, KeyFile: keyPath, ClientCAFile: junk,
+	}.TLSConfig()
+	if err == nil {
+		t.Fatal("TLSConfig accepted a CA file containing no certificates")
+	}
+}
+
+// writeTestKeyPair mints a throwaway self-signed certificate.
+func writeTestKeyPair(t *testing.T, dir string) (certPath, keyPath string) {
+	t.Helper()
+
+	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	tmpl := x509.Certificate{
+		SerialNumber:          big.NewInt(1),
+		Subject:               pkix.Name{CommonName: "test"},
+		NotBefore:             time.Now().Add(-time.Hour),
+		NotAfter:              time.Now().Add(time.Hour),
+		IsCA:                  true,
+		KeyUsage:              x509.KeyUsageDigitalSignature | x509.KeyUsageCertSign,
+		BasicConstraintsValid: true,
+	}
+	der, err := x509.CreateCertificate(rand.Reader, &tmpl, &tmpl, &key.PublicKey, key)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	certPath = filepath.Join(dir, "cert.pem")
+	keyPath = filepath.Join(dir, "key.pem")
+
+	certPEM := pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: der})
+	if err := os.WriteFile(certPath, certPEM, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	keyDER, err := x509.MarshalECPrivateKey(key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	keyPEM := pem.EncodeToMemory(&pem.Block{Type: "EC PRIVATE KEY", Bytes: keyDER})
+	if err := os.WriteFile(keyPath, keyPEM, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	return certPath, keyPath
 }

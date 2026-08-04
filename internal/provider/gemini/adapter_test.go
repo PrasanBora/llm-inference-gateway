@@ -619,7 +619,20 @@ func TestFinishReasonNormalizationIsTotal(t *testing.T) {
 // Reasoning tokens are billed but are NOT included in the visible output count on
 // this provider, so they must be summed in — dropping them under-reports what the
 // request cost (06 §5.6).
-func TestReportUsageFoldsBilledReasoningTokensIntoOutput(t *testing.T) {
+// TestReportUsageSeparatesBilledReasoningFromDeliveredOutput asserts the split
+// that replaced the old fold.
+//
+// This provider bills thought tokens the caller never receives, and reports them
+// OUTSIDE CandidatesTokenCount. For most of this project the canonical record
+// had nowhere to put them, so they were added into CompletionTokens: a bill that
+// omitted them was the worse of two inaccuracies, and the fold was documented as
+// such rather than pretended away.
+//
+// ADR-0018 removed the tradeoff. The two facts — what was delivered, what was
+// billed — are now reported separately, and neither number has to stand in for
+// the other. The total still counts both, because the total is a BILLING figure
+// and that is the arithmetic the fold was protecting.
+func TestReportUsageSeparatesBilledReasoningFromDeliveredOutput(t *testing.T) {
 	got := ReportUsage(&usageMetadata{
 		PromptTokenCount:        100,
 		CandidatesTokenCount:    20,
@@ -631,9 +644,16 @@ func TestReportUsageFoldsBilledReasoningTokensIntoOutput(t *testing.T) {
 	if got.PromptTokens != 100 {
 		t.Errorf("prompt = %d, want 100", got.PromptTokens)
 	}
-	if got.CompletionTokens != 25 {
-		t.Errorf("completion = %d, want 25 (20 visible + 5 billed-but-hidden); dropping the "+
-			"hidden tokens under-reports the bill", got.CompletionTokens)
+	if got.CompletionTokens != 20 {
+		t.Errorf("completion = %d, want 20 — the tokens actually DELIVERED. Folding "+
+			"hidden deliberation in here makes output length disagree with the "+
+			"content the caller received", got.CompletionTokens)
+	}
+	if got.ReasoningTokens == nil {
+		t.Fatal("reasoning tokens are nil; billed-but-hidden tokens vanished from the record")
+	}
+	if *got.ReasoningTokens != 5 {
+		t.Errorf("reasoning = %d, want 5", *got.ReasoningTokens)
 	}
 	if got.CachedTokens != 10 {
 		t.Errorf("cached = %d, want 10", got.CachedTokens)
@@ -641,14 +661,23 @@ func TestReportUsageFoldsBilledReasoningTokensIntoOutput(t *testing.T) {
 	if got.TotalTokens != 125 {
 		t.Errorf("total = %d, want the provider-reported 125", got.TotalTokens)
 	}
+	if got.TokenSource != canonical.TokenSourceProvider {
+		t.Errorf("token source = %q, want provider_reported", got.TokenSource)
+	}
 
 	// Never fabricate counts the provider did not report.
 	if empty := ReportUsage(nil); empty.TotalTokens != 0 {
 		t.Errorf("nil usage produced %+v", empty)
 	}
-	derived := ReportUsage(&usageMetadata{PromptTokenCount: 3, CandidatesTokenCount: 4})
-	if derived.TotalTokens != 7 {
-		t.Errorf("derived total = %d, want 7", derived.TotalTokens)
+
+	// A derived total must still include billed deliberation, or the fold's
+	// original argument reasserts itself as an under-report.
+	derived := ReportUsage(&usageMetadata{
+		PromptTokenCount: 3, CandidatesTokenCount: 4, ThoughtsTokenCount: 2,
+	})
+	if derived.TotalTokens != 9 {
+		t.Errorf("derived total = %d, want 9 (3 + 4 + 2 billed) — a total that "+
+			"omits hidden tokens under-reports the bill", derived.TotalTokens)
 	}
 }
 

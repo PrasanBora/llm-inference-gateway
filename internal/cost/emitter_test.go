@@ -3,8 +3,10 @@ package cost
 import (
 	"context"
 	"errors"
+	"fmt"
 	"reflect"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -456,4 +458,78 @@ func waitFor(t *testing.T, cond func() bool, what string) {
 		time.Sleep(time.Millisecond)
 	}
 	t.Fatalf("timed out waiting for %s", what)
+}
+
+// TestMemorySinkRecordsAndAggregateAreConsistent is a regression test for a
+// window in which the raw record stream ran ahead of the aggregate.
+//
+// The sink keeps both views on purpose (§10.3: the aggregate answers the
+// questions, the raw stream survives for audit and re-aggregation). That is only
+// useful if the two agree. They previously did not: Write appended under the
+// lock, released it, and aggregated afterwards, so a reader polling Records()
+// and then asking Spend() could observe a total missing the record it had just
+// seen — a silent, rare undercount that reads like a lost record rather than a
+// race.
+func TestMemorySinkRecordsAndAggregateAreConsistent(t *testing.T) {
+	sink := NewMemorySink(PrincipalHierarchy...)
+
+	const writers, perWriter = 8, 50
+	var wg sync.WaitGroup
+	for w := 0; w < writers; w++ {
+		wg.Add(1)
+		go func(w int) {
+			defer wg.Done()
+			for i := 0; i < perWriter; i++ {
+				_ = sink.Write(context.Background(), []Record{{
+					RecordID:  fmt.Sprintf("r-%d-%d", w, i),
+					RequestID: fmt.Sprintf("req-%d-%d", w, i),
+					Principal: Principal{
+						Org: "acme", Team: "platform", Product: "search",
+						Environment: "prod", KeyID: "k",
+					},
+					InputTokens: 1, OutputTokens: 1,
+					ActualCost: 100, Currency: "USD",
+				}})
+			}
+		}(w)
+	}
+
+	// A concurrent reader doing exactly what a consumer would: read the raw
+	// stream, then ask the aggregate about it. The aggregate must never be
+	// behind what the stream already showed.
+	done := make(chan struct{})
+	var mismatch atomic.Int64
+	go func() {
+		defer close(done)
+		for {
+			select {
+			case <-done:
+				return
+			default:
+			}
+			n := len(sink.Records())
+			if got := sink.Spend(Subject{Dimension: DimTeam, ID: "platform"}).Records; got < n {
+				mismatch.Add(1)
+			}
+			if n >= writers*perWriter {
+				return
+			}
+		}
+	}()
+
+	wg.Wait()
+	<-done
+
+	if got := mismatch.Load(); got != 0 {
+		t.Errorf("observed the aggregate trailing the raw stream %d time(s); the two "+
+			"views of this sink must not be readable in an inconsistent state", got)
+	}
+
+	total := sink.Spend(Subject{Dimension: DimTeam, ID: "platform"})
+	if total.Records != writers*perWriter {
+		t.Errorf("aggregate records = %d, want %d", total.Records, writers*perWriter)
+	}
+	if len(sink.Records()) != writers*perWriter {
+		t.Errorf("raw records = %d, want %d", len(sink.Records()), writers*perWriter)
+	}
 }

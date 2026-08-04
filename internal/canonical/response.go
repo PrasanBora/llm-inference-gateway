@@ -70,12 +70,68 @@ type ToolCallFunction struct {
 // caller often needs it at request time — to enforce a per-tenant budget, or to
 // decide whether to make a follow-up call.
 type Usage struct {
-	PromptTokens     int   `json:"prompt_tokens"`
-	CompletionTokens int   `json:"completion_tokens"`
-	TotalTokens      int   `json:"total_tokens"`
-	CachedTokens     int   `json:"cached_tokens"`
-	EstimatedCost    *Cost `json:"estimated_cost,omitempty"`
+	PromptTokens     int `json:"prompt_tokens"`
+	CompletionTokens int `json:"completion_tokens"`
+	TotalTokens      int `json:"total_tokens"`
+	CachedTokens     int `json:"cached_tokens"`
+
+	// ReasoningTokens are billed tokens the caller never sees in the content
+	// (06 §5.6). Reasoning models charge for hidden deliberation, so a response
+	// whose completion is 200 tokens can be billed for 2,000.
+	//
+	// It is a POINTER because absent and zero are different facts: a model that
+	// does not bill reasoning separately reports nothing, while a reasoning
+	// model that happened to deliberate briefly reports zero. Collapsing them
+	// would make "does this provider bill hidden tokens?" unanswerable from the
+	// data, and that is precisely the question a surprising invoice raises.
+	//
+	// It is NOT folded into CompletionTokens. A caller comparing completion
+	// length across providers is asking about output they received; a caller
+	// reconciling cost is asking about tokens they were billed for. One field
+	// answering both questions would answer neither honestly.
+	ReasoningTokens *int `json:"reasoning_tokens,omitempty"`
+
+	// TokenSource records WHERE these counts came from (06 §5.6).
+	//
+	// 06 is explicit that token accounting "is where the abstraction is most
+	// tempted to lie, and it must not... The canonical usage record's job is to
+	// be honest about provenance: it records whether the numbers came from the
+	// provider or were estimated by the gateway."
+	//
+	// Without it, a gateway-side estimate and a provider-reported count are
+	// indistinguishable on the wire, and every downstream consumer — the
+	// caller's own dashboard, an invoice reconciliation, the estimation-error
+	// metric — silently treats a guess as a measurement. That is the one error
+	// that makes a cost system worse than no cost system, because it is
+	// confidently wrong rather than obviously absent.
+	TokenSource TokenSource `json:"token_source,omitempty"`
+
+	EstimatedCost *Cost `json:"estimated_cost,omitempty"`
 }
+
+// TokenSource is the provenance of a usage record's counts (06 §5.6).
+//
+// The values are ordered by strength, and the rule when they mix is to report
+// the WEAKEST one: a record whose input came from the provider and whose output
+// the gateway tallied is `gateway_counted`, never `provider_reported`.
+// Over-claiming provenance on a mixed record is what would let the estimation-
+// error metric report its own bug as a provider discrepancy.
+type TokenSource string
+
+const (
+	// TokenSourceProvider means the provider reported these counts. The
+	// strongest claim available, and still not the invoice.
+	TokenSourceProvider TokenSource = "provider_reported"
+
+	// TokenSourceGateway means the gateway counted them itself — a streamed
+	// response tallied chunk by chunk when the provider sent no usage event.
+	TokenSourceGateway TokenSource = "gateway_counted"
+
+	// TokenSourceEstimated means no count was ever observed and these are the
+	// pre-call estimate. A caller must not reconcile against this figure, and
+	// labelling it plainly is how they know not to.
+	TokenSourceEstimated TokenSource = "estimated"
+)
 
 // Cost is marked as an estimate on purpose: pricing snapshots and provider
 // rounding mean the gateway's figure is authoritative-enough for attribution

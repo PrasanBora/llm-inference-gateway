@@ -669,8 +669,8 @@ func TranslateFinishReason(reason string, refused bool) canonical.FinishReason {
 // Reasoning tokens are reported by this provider in a separate detail field but
 // are ALREADY included in completion_tokens, so they are not added again. The
 // canonical usage record has nowhere to carry the breakdown (06 §2.2.6 asks for
-// a reasoning_tokens field that canonical.Usage does not have), so the split is
-// visible upstream only in cost totals — recorded here as a known gap.
+// a reasoning_tokens field), and since ADR-0018 the canonical record carries it
+// too, so the split is visible to the caller rather than only in cost totals.
 func ReportUsage(u *usage) canonical.Usage {
 	if u == nil {
 		return canonical.Usage{}
@@ -686,6 +686,18 @@ func ReportUsage(u *usage) canonical.Usage {
 	if u.PromptTokensDetails != nil {
 		out.CachedTokens = u.PromptTokensDetails.CachedTokens
 	}
+	if u.CompletionTokensDetails != nil {
+		// Reported SEPARATELY rather than left inside CompletionTokens.
+		//
+		// This provider counts reasoning tokens within completion_tokens, so a
+		// caller comparing output length against the bill sees a gap they
+		// cannot explain from the response. Surfacing the reasoning count is
+		// what closes it (06 §5.6, ADR-0018) — CompletionTokens keeps the
+		// provider's own meaning, and the breakdown is now readable beside it.
+		r := u.CompletionTokensDetails.ReasoningTokens
+		out.ReasoningTokens = &r
+	}
+	out.TokenSource = canonical.TokenSourceProvider
 	return out
 }
 
