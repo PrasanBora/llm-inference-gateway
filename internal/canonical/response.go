@@ -206,9 +206,22 @@ type FailoverInfo struct {
 
 // RoutingInfo records how the logical target resolved (08-routing-engine §10).
 type RoutingInfo struct {
-	Target      string `json:"target"`
-	Decision    string `json:"decision"`
-	SeedHonored *bool  `json:"seed_honored,omitempty"`
+	Target   string `json:"target"`
+	Decision string `json:"decision"`
+
+	// PolicyID, PolicyVersion, and Reason let a caller see WHY their request
+	// was routed as it was "without access to gateway internals" (08 §10).
+	//
+	// They were previously packed into Decision as a rendered string, which was
+	// legible but not queryable — a caller charting routing behaviour had to
+	// parse prose. Widening the type is an additive contract change: all three
+	// are omitempty, so a deployment with no routing policy emits exactly the
+	// bytes it emitted before.
+	PolicyID      string `json:"policy_id,omitempty"`
+	PolicyVersion int64  `json:"policy_version,omitempty"`
+	Reason        string `json:"reason,omitempty"`
+
+	SeedHonored *bool `json:"seed_honored,omitempty"`
 }
 
 // LatencyBreakdown makes the gateway's own overhead visible on purpose: the

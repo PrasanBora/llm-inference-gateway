@@ -55,6 +55,22 @@ const (
 	// because a silently-ignored temperature changes the answer the caller gets
 	// without telling them.
 	CapSamplingParams Capability = "sampling_params"
+
+	// CapPenalties is frequency_penalty / presence_penalty support.
+	//
+	// SEPARATE from CapSamplingParams, because the two do not travel together:
+	// Gemini accepts temperature and top_p and has no penalty parameters at all,
+	// while Anthropic rejects both groups. Folding them into one capability
+	// would make a request that sets only temperature unroutable to Gemini,
+	// which can serve it perfectly well.
+	//
+	// It exists at all because 05 §1.1 principle 3 makes silent parameter loss
+	// the one thing this abstraction may never do: "silent capability loss is
+	// the single most dangerous failure mode an abstraction layer can have."
+	// Without a capability to declare, a penalty simply vanished on two of three
+	// adapters, and the caller received a plausible answer generated under
+	// settings they did not ask for.
+	CapPenalties Capability = "penalties"
 )
 
 // SystemPromptStyle records how a provider represents the system prompt
@@ -107,7 +123,7 @@ func (mc ModelCapabilities) List() []Capability {
 	order := []Capability{
 		CapStreaming, CapTools, CapParallelToolCalls, CapJSONMode,
 		CapJSONSchema, CapVision, CapAudioInput, CapSeed,
-		CapPromptCaching, CapLogprobs, CapSamplingParams,
+		CapPromptCaching, CapLogprobs, CapSamplingParams, CapPenalties,
 	}
 	out := make([]Capability, 0, len(order))
 	for _, c := range order {
@@ -147,6 +163,9 @@ func RequiredCapabilities(r *Request) []Capability {
 	}
 	if r.Temperature != nil || r.TopP != nil {
 		add(CapSamplingParams)
+	}
+	if r.FrequencyPenalty != nil || r.PresencePenalty != nil {
+		add(CapPenalties)
 	}
 	if r.ResponseFormat != nil {
 		switch r.ResponseFormat.Type {

@@ -162,14 +162,77 @@ func (s *Server) Handler() http.Handler {
 	mux.Handle("GET /v1/models", s.authenticated(s.handleModels))
 	mux.Handle("POST /v1/chat/completions", s.authenticated(s.handleChatCompletions))
 
-	return s.withRequestContext(mux)
+	// ServeMux answers an unmatched path or method with a plain-text body, which
+	// would be the one place in this gateway where an error is not the canonical
+	// envelope. 05 §8.1 says every error on every endpoint, and a caller's
+	// error handling should not need a special case for "the path was wrong".
+	return s.withRequestContext(canonicalNotFound(mux))
+}
+
+// headerRequestID is the correlation header, read on the way in and written on
+// the way out.
+const headerRequestID = "X-Request-Id"
+
+// maxRequestIDLen bounds an adopted correlation id.
+const maxRequestIDLen = 128
+
+// sanitizeRequestID accepts a caller-supplied correlation id, or returns empty.
+//
+// The charset is deliberately narrow — the id is echoed into logs, spans, and
+// metering records, so anything that could be mistaken for structure in those
+// formats is refused rather than escaped. Refusing is cheap here and escaping
+// would have to be correct in every sink forever.
+func sanitizeRequestID(v string) string {
+	if v == "" || len(v) > maxRequestIDLen {
+		return ""
+	}
+	for i := 0; i < len(v); i++ {
+		c := v[i]
+		switch {
+		case c >= 'a' && c <= 'z', c >= 'A' && c <= 'Z', c >= '0' && c <= '9':
+		case c == '-' || c == '_' || c == '.' || c == ':':
+		default:
+			return ""
+		}
+	}
+	return v
+}
+
+// canonicalNotFound renders an unmatched route as the canonical error envelope.
+//
+// It probes the mux rather than duplicating its routing table: Handler reports
+// whether a pattern matched, so this cannot drift out of step with the routes
+// registered above.
+func canonicalNotFound(mux *http.ServeMux) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if _, pattern := mux.Handler(r); pattern != "" {
+			mux.ServeHTTP(w, r)
+			return
+		}
+		writeError(w, r, canonical.Newf(canonical.CodeInvalidRequest,
+			"no route for %s %s", r.Method, r.URL.Path))
+	})
 }
 
 // withRequestContext assigns a request id, attaches a scoped logger, and
 // converts a panic into a typed internal error rather than a dropped connection.
 func (s *Server) withRequestContext(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		requestID := obs.NewRequestID()
+		// A caller-supplied correlation id is ADOPTED rather than replaced
+		// (05 §2.5). A caller who already has a trace id for this operation
+		// should be able to find the gateway's view of it under the same id,
+		// instead of having to join two identifier spaces after the fact.
+		//
+		// It is bounded and character-checked before use, because it is
+		// caller-controlled and it lands in every log line, every span, and
+		// every metering record. An unbounded id is a log-injection vector and
+		// an unbounded metric label; a rejected one silently becomes a
+		// gateway-generated id rather than failing the request, since a
+		// malformed correlation id is not a reason to refuse to serve.
+		requestID := sanitizeRequestID(r.Header.Get(headerRequestID))
+		if requestID == "" {
+			requestID = obs.NewRequestID()
+		}
 
 		log := s.log.With(
 			"request_id", requestID,
@@ -190,7 +253,7 @@ func (s *Server) withRequestContext(next http.Handler) http.Handler {
 
 		// Echo the correlation id even on failures, so a caller can always cite
 		// it in a support ticket.
-		w.Header().Set("X-Request-Id", requestID)
+		w.Header().Set(headerRequestID, requestID)
 
 		defer func() {
 			if rec := recover(); rec != nil {
@@ -548,6 +611,7 @@ func (s *Server) writeUnary(ctx context.Context, w http.ResponseWriter, r *http.
 		"policy_version", c.PolicySnapshotVersion,
 	)
 
+	applyLimitHeaders(w, c)
 	writeJSON(w, r, http.StatusOK, c.Response)
 
 	// Write-behind, strictly AFTER the caller is served: 04 §2.8 keeps the
@@ -591,6 +655,8 @@ func (s *Server) writeStream(
 			canonical.Newf(canonical.CodeInternal, "pipeline produced no stream"))
 		return
 	}
+
+	applyLimitHeaders(w, c)
 
 	sw, err := newSSEWriter(w, c.RequestID)
 	if err != nil {
@@ -700,6 +766,7 @@ func (s *Server) finishWithError(
 ) {
 	ce := canonical.AsError(err).WithRequestID(c.RequestID)
 	s.recordOutcome(ctx, c, dims, c.GatewayMeta(time.Now()), ce)
+	applyLimitHeaders(w, c)
 
 	// A failed request consumed no output tokens, but its reservation is real
 	// and must be released — otherwise a provider outage would progressively
@@ -723,6 +790,24 @@ func (s *Server) finishWithError(
 	)
 
 	writeError(w, r, ce)
+}
+
+// applyLimitHeaders writes the quota and budget headers onto a response.
+//
+// 05 §10 says "every response", and it means every one: a caller can only
+// self-pace if the numbers arrive on the successes too. Headers that appeared
+// only on a 429 would tell a caller they had hit the wall at the exact moment
+// it stopped being useful to know — the whole point is to let them slow down
+// BEFORE that.
+//
+// This must run before the first byte of the body, which on the streaming path
+// means before the SSE writer flushes its own headers.
+func applyLimitHeaders(w http.ResponseWriter, c *gateway.Ctx) {
+	sig, ok := c.LimitSignal.(limiter.Signal)
+	if !ok {
+		return
+	}
+	sig.Apply(w.Header())
 }
 
 func writeJSON(w http.ResponseWriter, r *http.Request, status int, payload any) {

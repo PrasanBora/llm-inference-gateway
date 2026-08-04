@@ -1088,3 +1088,59 @@ func TestOversizedRequestIsRejectedAtTheDoor(t *testing.T) {
 		t.Error("an oversized request must never reach the provider")
 	}
 }
+
+// TestAnUnsupportedPenaltyIsRefusedRatherThanDropped is 05 §1.1 principle 3
+// made enforceable.
+//
+// "Silent capability loss is the single most dangerous failure mode an
+// abstraction layer can have." A penalty parameter used to vanish on two of the
+// three adapters: the caller set frequency_penalty, the gateway forwarded a
+// request without it, and a plausible answer came back generated under settings
+// nobody asked for. Nothing anywhere reported it — not an error, not a
+// degradation, not a log line.
+//
+// The fix is the mechanism that already existed for every other capability:
+// declare it, derive the requirement from the request, and let routing refuse.
+// This test is what keeps the next parameter from being added without one.
+func TestAnUnsupportedPenaltyIsRefusedRatherThanDropped(t *testing.T) {
+	h := newHarness(t)
+
+	const body = `{"model":"chat-default","messages":[{"role":"user","content":"Hi"}],` +
+		`"frequency_penalty":0.5}`
+
+	req, err := http.NewRequestWithContext(context.Background(), http.MethodPost,
+		h.server.URL+"/v1/chat/completions", strings.NewReader(body))
+	if err != nil {
+		t.Fatalf("build request: %v", err)
+	}
+	req.Header.Set("Authorization", "Bearer "+devKey)
+
+	resp, err := h.server.Client().Do(req)
+	if err != nil {
+		t.Fatalf("request: %v", err)
+	}
+	defer resp.Body.Close()
+	raw, _ := io.ReadAll(resp.Body)
+
+	// The harness serves anthropic, which has no penalty parameters at all.
+	if resp.StatusCode == http.StatusOK {
+		t.Fatalf("a frequency_penalty was accepted by a provider that has no such "+
+			"parameter; it was silently dropped and the caller received an answer "+
+			"generated under settings they did not request. body = %s", raw)
+	}
+	if resp.StatusCode != http.StatusUnprocessableEntity {
+		t.Fatalf("status = %d, want 422 capability_unsupported; body = %s",
+			resp.StatusCode, raw)
+	}
+
+	var env canonical.ErrorEnvelope
+	if err := json.Unmarshal(raw, &env); err != nil {
+		t.Fatalf("decode: %v", err)
+	}
+	if env.Error == nil || env.Error.Code != canonical.CodeCapabilityUnsupported {
+		t.Errorf("code = %v, want capability_unsupported", env.Error)
+	}
+	if env.Error != nil && env.Error.Retryable {
+		t.Error("a capability mismatch is marked retryable; retrying cannot help")
+	}
+}

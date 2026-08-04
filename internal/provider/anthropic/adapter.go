@@ -147,6 +147,11 @@ func declaredModels() map[string]canonical.ModelCapabilities {
 
 				// Deliberately unsupported — see the doc comment above.
 				canonical.CapSamplingParams: false,
+				// No penalty parameters exist on this API. Declared FALSE rather
+				// than left undeclared so a request that sets one is refused or
+				// routed elsewhere, instead of being answered under settings the
+				// caller did not ask for (05 §1.1 principle 3).
+				canonical.CapPenalties: false,
 				// No seed parameter on this provider.
 				canonical.CapSeed: false,
 				// JSON-object mode is expressed via schema, not a bare mode flag.

@@ -163,8 +163,11 @@ func declaredModels() map[string]canonical.ModelCapabilities {
 				canonical.CapVision:            vision,
 				canonical.CapPromptCaching:     true,
 				canonical.CapSamplingParams:    true,
-				canonical.CapSeed:              true,
-				canonical.CapLogprobs:          true,
+				// This provider accepts both penalties, and the adapter passes
+				// them through — see TranslateRequest.
+				canonical.CapPenalties: true,
+				canonical.CapSeed:      true,
+				canonical.CapLogprobs:  true,
 
 				canonical.CapAudioInput: false,
 			},

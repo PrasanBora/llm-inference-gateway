@@ -260,3 +260,77 @@ func TestFailedRequestReleasesItsReservation(t *testing.T) {
 			"(%d, %v) — failed requests leaked their reservations", status, cerr)
 	}
 }
+
+// --- 05 §10: quota headers on EVERY response ---------------------------------
+
+// quotaPolicy is a ceiling generous enough that requests succeed, so the
+// headers can be checked on a 200 rather than only on a rejection.
+func quotaPolicy() limiter.Policy {
+	return limiter.Policy{
+		Limits: []limiter.Limit{{
+			Subject:     limiter.Subject{Type: limiter.SubjectTeam, ID: "*"},
+			Dimension:   limiter.DimRequests,
+			Window:      limiter.LimitWindow{Interval: time.Hour},
+			Allowance:   1000,
+			Enforcement: limiter.EnforceHard,
+		}},
+	}
+}
+
+// TestQuotaHeadersAppearOnSuccessesNotJustRejections is the property that makes
+// self-pacing possible at all.
+//
+// 05 §10 says "every response", and the SUCCESSES are the ones that matter: a
+// caller can only slow down BEFORE hitting the wall. Headers that arrived only
+// on a 429 would deliver the numbers at the exact moment they stopped being
+// actionable.
+//
+// The mechanism — limiter.Signal.Apply and twelve header constants — existed
+// and was fully unit-tested for a long time with no caller anywhere in the
+// request path.
+func TestQuotaHeadersAppearOnSuccessesNotJustRejections(t *testing.T) {
+	ts, _ := serveLimited(t, quotaPolicy())
+
+	status, cerr, hdr := askAs(t, ts, devKey)
+	if status != http.StatusOK {
+		t.Fatalf("status = %d (%v), want 200", status, cerr)
+	}
+
+	for _, name := range []string{limiter.HeaderLimit, limiter.HeaderRemaining} {
+		if hdr.Get(name) == "" {
+			t.Errorf("%s is absent from a 200; a caller cannot pace against a number "+
+				"they receive only once they have already been rejected", name)
+		}
+	}
+	if hdr.Get(limiter.HeaderDimension) == "" {
+		t.Error("the binding dimension is unnamed, so a caller cannot tell whether " +
+			"they are near a request, token, or cost ceiling")
+	}
+}
+
+// TestQuotaHeadersSurviveTheSSEFlush covers the path where they are easiest to
+// lose: the SSE writer emits its own headers and flushes immediately, so
+// anything set after that flush never reaches the client.
+func TestQuotaHeadersSurviveTheSSEFlush(t *testing.T) {
+	ts, _ := serveLimited(t, quotaPolicy())
+
+	req, err := http.NewRequestWithContext(context.Background(), http.MethodPost,
+		ts.URL+"/v1/chat/completions",
+		strings.NewReader(`{"model":"chat-default","messages":[{"role":"user","content":"Hi"}],"stream":true}`))
+	if err != nil {
+		t.Fatalf("build request: %v", err)
+	}
+	req.Header.Set("Authorization", "Bearer "+devKey)
+
+	resp, err := ts.Client().Do(req)
+	if err != nil {
+		t.Fatalf("request: %v", err)
+	}
+	defer resp.Body.Close()
+
+	if resp.Header.Get(limiter.HeaderLimit) == "" {
+		t.Error("no quota header on a stream; they were set after the SSE writer " +
+			"had already flushed its own")
+	}
+	_, _ = io.Copy(io.Discard, resp.Body)
+}

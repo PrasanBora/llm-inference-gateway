@@ -360,7 +360,18 @@ func (c *Ctx) GatewayMeta(now time.Time) canonical.GatewayMeta {
 		if target == "" {
 			target = "capability-selector"
 		}
-		meta.Routing = &canonical.RoutingInfo{Target: target, Decision: "static"}
+		// The router's own account when a policy produced one; "static" only
+		// when the capability-only walk ran, which genuinely IS a static
+		// configured-order decision. Reporting "static" for a live cost-aware
+		// choice was a constant that made the routing_strategy telemetry
+		// dimension single-valued fleet-wide.
+		if d, ok := c.Decision.(interface {
+			RoutingInfo() *canonical.RoutingInfo
+		}); ok && d != nil {
+			meta.Routing = d.RoutingInfo()
+		} else {
+			meta.Routing = &canonical.RoutingInfo{Target: target, Decision: "static"}
+		}
 	}
 
 	return meta

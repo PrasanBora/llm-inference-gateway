@@ -300,7 +300,14 @@ func (d *Decision) RoutingInfo() *canonical.RoutingInfo {
 	}
 	return &canonical.RoutingInfo{
 		Target:   target,
-		Decision: string(d.Strategy) + " (" + d.PolicyID + ")",
+		Decision: string(d.Strategy),
+
+		// Structured rather than packed into Decision, since ADR-0018's
+		// precedent: a caller charting routing behaviour should be able to
+		// group by policy without parsing prose.
+		PolicyID:      d.PolicyID,
+		PolicyVersion: d.PolicyVersion,
+		Reason:        d.Reason(),
 	}
 }
 

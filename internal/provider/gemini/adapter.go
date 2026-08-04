@@ -171,7 +171,12 @@ func declaredModels() map[string]canonical.ModelCapabilities {
 				canonical.CapVision:         true,
 				canonical.CapAudioInput:     audio,
 				canonical.CapSamplingParams: true,
-				canonical.CapPromptCaching:  true,
+				// Temperature and top_p yes, penalties no — which is exactly why
+				// these are two capabilities and not one. Folding them together
+				// would make a temperature-only request unroutable here, and
+				// this model can serve it perfectly well.
+				canonical.CapPenalties:     false,
+				canonical.CapPromptCaching: true,
 
 				canonical.CapParallelToolCalls: false,
 				canonical.CapSeed:              false,
