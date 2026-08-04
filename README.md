@@ -8,7 +8,11 @@ Applications talk to one gateway. The gateway talks to every provider — OpenAI
 
 ---
 
-> **Status: Design phase.** This repository currently contains architecture and design documentation only. No production code has been written. Every decision below is being made deliberately and recorded before implementation begins. See [`docs/`](docs/) for the full design set and [`docs/decisions/`](docs/decisions/) for the Architecture Decision Records.
+> **Status: Implemented.** ~47k lines of Go across 30 packages, 711 tests green under the race detector, with the design set in [`docs/`](docs/) and 18 Architecture Decision Records in [`docs/decisions/`](docs/decisions/) kept in step with the code.
+>
+> Phases 0–7 of the [roadmap](docs/16-roadmap.md) are built and wired end to end: the canonical contract and streaming spine, three provider adapters behind a conformance suite, retry/circuit-breaking/failover, token-aware limiting with cost metering and attribution, a two-tier cache, a policy routing engine, and the operability layer — hot reload with last-known-good, the degradation ladder, credential custody, and overload shedding. A [chaos suite](test/chaos/) kills each dependency in turn and asserts the documented degradation.
+>
+> Start with the [API guide](docs/api-guide.md) to call it, the [operator guide](docs/operator-guide.md) to run it, or [provider onboarding](docs/provider-onboarding.md) to add an adapter. [`TODO.md`](TODO.md) records what remains.
 
 ---
 
