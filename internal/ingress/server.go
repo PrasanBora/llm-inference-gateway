@@ -21,6 +21,7 @@ import (
 	"github.com/PrasanBora/llm-inference-gateway/internal/cache/semantic"
 	"github.com/PrasanBora/llm-inference-gateway/internal/canonical"
 	"github.com/PrasanBora/llm-inference-gateway/internal/config"
+	"github.com/PrasanBora/llm-inference-gateway/internal/cost"
 	"github.com/PrasanBora/llm-inference-gateway/internal/degrade"
 	"github.com/PrasanBora/llm-inference-gateway/internal/gateway"
 	"github.com/PrasanBora/llm-inference-gateway/internal/limiter"
@@ -44,6 +45,7 @@ type Server struct {
 	tel      *obs.Telemetry
 	cache    *cache.Cache
 	semantic *semantic.Cache
+	meter    *cost.Meter
 	limiter  *limiter.Limiter
 	health   *degrade.Health
 	exec     *reliability.Executor
@@ -90,6 +92,12 @@ type Deps struct {
 	// migration — a deployment with no `routing:` block keeps what it had.
 	Router *routing.Router
 
+	// Meter is the cost subsystem (15-cost-tracking). Nil disables metering
+	// entirely, which costs visibility and nothing else: metering OBSERVES and
+	// never enforces (15 §7.1), so its absence must not change a single
+	// request's outcome.
+	Meter *cost.Meter
+
 	// Limiter, Health, and Executor are the admission, degradation, and
 	// reliability layers. Each may be nil.
 	Limiter  *limiter.Limiter
@@ -113,6 +121,7 @@ func New(d Deps) *Server {
 		tel:      d.Telemetry,
 		cache:    d.Cache,
 		semantic: d.Semantic,
+		meter:    d.Meter,
 		limiter:  d.Limiter,
 		health:   d.Health,
 		exec:     d.Executor,
@@ -424,6 +433,21 @@ func (s *Server) handleChatCompletions(w http.ResponseWriter, r *http.Request, p
 	c.Stream = req.Stream
 	c.RawBodyBytes = len(body)
 
+	// The metering ledger is created here, before the pipeline, because its
+	// two required inputs — the principal and the request id — are known here
+	// and because a record must exist for a request that fails in the FIRST
+	// stage. Creating it later would silently exclude the cheapest-to-fail
+	// requests from the cost picture, which is the population most likely to be
+	// anomalous (15 §2.2).
+	if s.meter != nil {
+		c.Ledger = s.meter.Ledger(cost.LedgerOptions{
+			RequestID:     requestID,
+			Principal:     cost.FromAuth(principal, s.meter.Org),
+			LogicalModel:  req.Model.Logical,
+			PolicyVersion: cfg.Version,
+		})
+	}
+
 	// Dimensions are seeded with what is known now and enriched at egress with
 	// what only the pipeline can supply (which provider served, cache outcome,
 	// whether failover happened).
@@ -504,6 +528,13 @@ func (s *Server) writeUnary(ctx context.Context, w http.ResponseWriter, r *http.
 
 	c.Response.ID = c.RequestID
 	c.Response.Gateway = c.GatewayMeta(time.Now())
+
+	// The caller's own spend, on the caller's own response (05 §6.4). A cost
+	// figure only FinOps can see answers the org's question and leaves the team
+	// that incurred it none the wiser.
+	if m, ok := gateway.CostSummary(c); ok {
+		c.Response.Usage.EstimatedCost = m
+	}
 	s.recordOutcome(ctx, c, dims, c.Response.Gateway, nil)
 
 	obs.Logger(ctx).Info("request completed",
@@ -525,6 +556,11 @@ func (s *Server) writeUnary(ctx context.Context, w http.ResponseWriter, r *http.
 	if wb, ok := c.CacheWriteback.(*cache.Writeback); ok && wb != nil && s.cache != nil {
 		s.cache.WriteBehind(context.WithoutCancel(ctx), wb, c.Response, c.Response.Gateway.ServedBy)
 	}
+
+	// Metering, strictly after the caller is served. Emission is async by
+	// construction (15 §10.1) but even assembling the batch belongs here: the
+	// response is already on the wire, so nothing below can add latency to it.
+	s.finishMetering(ctx, c)
 
 	// The semantic index is written from its OWN token, never inferred from the
 	// exact one. The two gates disagree by design — the semantic floor is a
@@ -617,6 +653,11 @@ func (s *Server) writeStream(
 	}
 	s.recordOutcome(ctx, c, dims, c.GatewayMeta(time.Now()), streamErr)
 
+	// The stream's metering attempt closes HERE, not in the stage that opened
+	// it: only now is the true output count known, and only now is it known
+	// whether the caller stayed to receive it (15 §3.3).
+	gateway.CloseStreamMetering(c, res.Usage, res.FinishReason, res.Err)
+
 	// A cancelled stream refunds the tail it never generated but keeps what it
 	// did (05 §7.4); any other ending settles against the final usage.
 	settleCtx := context.WithoutCancel(ctx)
@@ -626,7 +667,26 @@ func (s *Server) writeStream(
 		gateway.SettleLimiter(settleCtx, s.limiter, c, res.Usage)
 	}
 
+	s.finishMetering(ctx, c)
+
 	logStreamOutcome(ctx, c, res)
+}
+
+// finishMetering stamps the request's metered figures and hands its records to
+// the async emitter.
+//
+// Idempotent, because the paths that call it are not mutually exclusive in
+// every failure mode: a stream that errors mid-flight runs the streaming egress
+// AND may reach finishWithError. Emitting twice would double-count spend, which
+// is a worse failure than emitting zero times — an undercount looks like a bug,
+// an overcount looks like an invoice.
+func (s *Server) finishMetering(ctx context.Context, c *gateway.Ctx) {
+	if s.meter == nil || c.MeteringEmitted {
+		return
+	}
+	c.MeteringEmitted = true
+	gateway.StampAccounting(c)
+	gateway.EmitCost(context.WithoutCancel(ctx), s.meter, c)
 }
 
 // finishWithError renders a pipeline failure as the canonical error envelope.
@@ -645,6 +705,12 @@ func (s *Server) finishWithError(
 	// and must be released — otherwise a provider outage would progressively
 	// shed a tenant's own healthy traffic as unsettled reservations accumulate.
 	gateway.CancelLimiter(context.WithoutCancel(ctx), s.limiter, c)
+
+	// A failed request is still a metered request. An attempt that burned 400
+	// tokens before timing out cost exactly that, and dropping its record here
+	// would make outage spend invisible in the one period it matters most
+	// (15 §2.1).
+	s.finishMetering(ctx, c)
 
 	// Log the full chain server-side — including the wrapped upstream cause,
 	// which is deliberately absent from the response body (14 §6, §7).

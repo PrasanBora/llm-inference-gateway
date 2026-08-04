@@ -321,10 +321,28 @@ func SettleLimiter(ctx context.Context, lim *limiter.Limiter, c *Ctx, usage cano
 	if !ok || res == nil || lim == nil {
 		return
 	}
-	_, _ = lim.Settle(ctx, res, limiter.Usage{
+
+	// Tokens come from the usage the provider reported. The COST, when metering
+	// produced one, comes from the ledger rather than from a second computation
+	// here — 15 §7.2 and 13 §7.1 want the figure the limiter settles against,
+	// the figure on the dashboard, and the figure finance reconciles to be one
+	// number computed once. Two independent computations of a request's cost is
+	// not redundancy; it is a guarantee that two systems eventually disagree
+	// and nobody can say which is right.
+	u := limiter.Usage{
 		InputTokens:  usage.PromptTokens,
 		OutputTokens: usage.CompletionTokens,
-	})
+	}
+	if st, ok := CostSettlement(c); ok {
+		// Both types count 10^-8 of one currency unit, so this is a change of
+		// name and not of scale. Asserting that here rather than dividing by a
+		// magic factor is deliberate: a scale mismatch between the meter and
+		// the budget enforcer would be a silent 100x over- or under-charge, and
+		// the compiler is a better place to catch it than an invoice.
+		mc := limiter.MicroCents(st.ActualCost)
+		u.Cost = &mc
+	}
+	_, _ = lim.Settle(ctx, res, u)
 }
 
 // CancelLimiter refunds the untouched tail of a reservation when a stream is
@@ -450,6 +468,13 @@ func serveFromCache(
 		gc.ServedByOverride = entry.ServedBy
 	}
 
+	// The saving is metered from the CACHED response's own token counts,
+	// priced against the target that originally produced it. Doing it here
+	// rather than at egress is what keeps it correct for a streamed replay
+	// too: the response object exists at this moment on both paths, whereas
+	// after the replay stream is built only the stream does.
+	RecordCacheHit(gc, resp, tier, meterLatency(gc, time.Now()))
+
 	if gc.Stream {
 		// Replay as a STREAM. A caller that asked for a stream gets one, even
 		// though the cached artifact is a complete response — 07 §7 and 10 §8
@@ -547,7 +572,22 @@ func ProviderStage(reg *provider.Registry, exec *reliability.Executor) Stage {
 					return nil, canonical.Newf(canonical.CodeInternal,
 						"no adapter registered for provider %q", t.Provider)
 				}
-				return a.Stream(ctx, c.Canonical, t)
+				st, err := a.Stream(ctx, c.Canonical, t)
+				if err != nil {
+					// The attempt never produced a stream, so it ends here and
+					// is metered here. Only a stream that OPENS survives the
+					// stage (see below).
+					closeCostAttempt(openCostAttempt(c, t, reasonFor(c, t)), nil, err)
+					return nil, err
+				}
+				// A stream's cost is not knowable yet: output accrues chunk by
+				// chunk and the true count arrives with the terminal event
+				// (15 §3.3). So the attempt is handed to egress, which closes it
+				// once the pump finishes — including when the pump finishes
+				// because the caller hung up, which is the case that makes
+				// wasted output visible at all.
+				c.CostAttempt = openCostAttempt(c, t, reasonFor(c, t))
+				return st, nil
 			})
 			if err != nil {
 				recordAttempts(c, attemptsOf(err))
@@ -567,7 +607,15 @@ func ProviderStage(reg *provider.Registry, exec *reliability.Executor) Stage {
 				return nil, canonical.Newf(canonical.CodeInternal,
 					"no adapter registered for provider %q", t.Provider)
 			}
-			return a.Complete(ctx, c.Canonical, t)
+			// Metering opens INSIDE the walk, so every attempt the executor
+			// makes gets its own record — including the ones that failed. A
+			// meter that only saw the winning attempt would report the cost of
+			// what the caller received rather than what the fleet spent, and
+			// the difference between those is the failover cost (15 §2.1).
+			meter := openCostAttempt(c, t, reasonFor(c, t))
+			resp, err := a.Complete(ctx, c.Canonical, t)
+			closeCostAttempt(meter, resp, err)
+			return resp, err
 		})
 
 		// The attempt history is recorded whether the walk succeeded or not —
@@ -614,12 +662,18 @@ func singleAttempt(
 
 	start := time.Now()
 
+	meter := openCostAttempt(c, target, cand.Reason)
+
 	if c.Stream {
 		s, err := adapter.Stream(ctx, c.Canonical, target)
 		if err != nil {
+			closeCostAttempt(meter, nil, err)
 			c.RecordAttempt(failedAttempt(cand, start, err))
 			return err
 		}
+		// Handed to egress, which closes it when the pump ends — see the same
+		// handoff on the executor path above.
+		c.CostAttempt = meter
 		// The attempt is recorded as successful once the stream OPENS. Whether
 		// the generation completes is a separate outcome carried by the stream's
 		// own terminal event (10 §2.5) — conflating the two would make every
@@ -633,6 +687,7 @@ func singleAttempt(
 	}
 
 	resp, err := adapter.Complete(ctx, c.Canonical, target)
+	closeCostAttempt(meter, resp, err)
 	if err != nil {
 		c.RecordAttempt(failedAttempt(cand, start, err))
 		return err
@@ -643,6 +698,26 @@ func singleAttempt(
 	})
 	c.Response = resp
 	return nil
+}
+
+// reasonFor recovers the routing reason for a target mid-walk.
+//
+// The executor hands the attempt function a provider.Target and nothing else,
+// which is correct — it should not have to carry routing's vocabulary. But the
+// metering record wants to know whether this attempt was the primary choice or
+// a failover, so the reason is looked back up from the plan the router built.
+//
+// Not found means the executor is trying something the plan did not contain,
+// which should be impossible; recording it as primary rather than dropping the
+// record keeps a routing bug from also becoming a metering hole.
+func reasonFor(c *Ctx, t provider.Target) string {
+	for i := range c.Route {
+		r := &c.Route[i]
+		if r.Provider == t.Provider && r.Model == t.Model && r.Region == t.Region {
+			return r.Reason
+		}
+	}
+	return ""
 }
 
 func failedAttempt(cand Candidate, start time.Time, err error) canonical.Attempt {

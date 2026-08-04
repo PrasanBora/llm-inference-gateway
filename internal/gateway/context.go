@@ -80,6 +80,31 @@ type Ctx struct {
 	// concrete types, matching how Reservation and LimitSignal are carried.
 	Decision any
 
+	// Ledger accumulates this request's metering records (15 §2.2), or is nil
+	// when no meter is configured.
+	//
+	// It is per-request in-memory state with the same lifetime as this Ctx, and
+	// it is the ONE place a cost figure is computed: the limiter settles against
+	// a Settlement derived from it, the response reports from it, and the
+	// exporter emits it. Computing spend twice is how three systems come to hold
+	// three different numbers for the same request (13 §7.1).
+	//
+	// Typed as any so this package does not depend on the cost package's
+	// concrete types, matching Reservation and Decision.
+	Ledger any
+
+	// CostAttempt is the metering attempt currently open, when one is.
+	//
+	// It exists because a STREAM's attempt cannot close where it opened: output
+	// accrues chunk by chunk from the pump goroutine, and the true token count
+	// is not known until the stream terminates (15 §3.3). The unary path opens
+	// and closes within one call and never sets this.
+	CostAttempt any
+
+	// MeteringEmitted guards against double emission. See Server.finishMetering
+	// on why an overcount is the worse failure of the two.
+	MeteringEmitted bool
+
 	// Attempts is the full history of every provider attempt: the audit trail
 	// for failover and post-hoc debugging.
 	Attempts []canonical.Attempt

@@ -6,6 +6,7 @@ import (
 	"errors"
 	"flag"
 	"fmt"
+	"log/slog"
 	"net/http"
 	"os"
 	"os/signal"
@@ -18,6 +19,7 @@ import (
 	"github.com/PrasanBora/llm-inference-gateway/internal/cache/semantic"
 	"github.com/PrasanBora/llm-inference-gateway/internal/config"
 	"github.com/PrasanBora/llm-inference-gateway/internal/config/watch"
+	"github.com/PrasanBora/llm-inference-gateway/internal/cost"
 	"github.com/PrasanBora/llm-inference-gateway/internal/degrade"
 	"github.com/PrasanBora/llm-inference-gateway/internal/ingress"
 	"github.com/PrasanBora/llm-inference-gateway/internal/limiter"
@@ -134,6 +136,24 @@ func run() error {
 	// The reliability executor owns retry, circuit breaking, and the failover
 	// walk. Adapters classify failures; this layer decides what to do about
 	// them, uniformly across providers (06 §4.3).
+	meter, err := buildMeter(cfg, log)
+	if err != nil {
+		return err
+	}
+	if meter != nil {
+		// Flushing on shutdown is what makes the last few seconds of spend
+		// survive a deploy. Without it a rolling restart silently drops every
+		// record still sitting in the emitter's buffer — a small, constant,
+		// invisible undercount that only ever shows up as invoice drift.
+		defer func() {
+			flushCtx, cancel := context.WithTimeout(context.WithoutCancel(rootCtx), 5*time.Second)
+			defer cancel()
+			if err := meter.Close(flushCtx); err != nil {
+				log.Warn("cost meter did not flush cleanly", "error", err)
+			}
+		}()
+	}
+
 	breaker := reliability.NewBreaker(cfg.Reliability.Breaker)
 	exec := reliability.NewExecutor(cfg.Reliability, breaker)
 
@@ -160,6 +180,7 @@ func run() error {
 		Cache:     cch,
 		Semantic:  sem,
 		Router:    router,
+		Meter:     meter,
 		Limiter:   lim,
 		Health:    health,
 		Executor:  exec,
@@ -422,6 +443,40 @@ func buildLimiter(cfg config.Config) (*limiter.Limiter, error) {
 // source may only degrade toward keeping traffic flowing. Wiring a stub that
 // returned zero values would be worse than nil, because a zero Budget looks
 // like a measured "not exhausted" reading rather than an absent one.
+// buildMeter constructs the cost subsystem (15-cost-tracking).
+//
+// It returns (nil, nil) when no pricing is configured. That is not a
+// degradation: metering OBSERVES and never enforces (15 §7.1), so a deployment
+// without it takes exactly the request path it took before metering existed.
+// Building a meter with an empty price table would be worse than none — every
+// record would price at zero, and a confident zero is indistinguishable from a
+// free request until someone reconciles against an invoice.
+//
+// The SINK is the deployment's choice: a warehouse loader, a Kafka topic, an
+// object-store batch writer. What ships here is the in-memory sink, which makes
+// spend queryable for the life of the process and is honest about being exactly
+// that. Wiring a durable one is a config-and-code change of a few lines against
+// the cost.Sink interface, and deliberately not something this binary guesses at.
+func buildMeter(cfg config.Config, log *slog.Logger) (*cost.Meter, error) {
+	if len(cfg.Cost.Pricing.Rates) == 0 {
+		return nil, nil
+	}
+
+	sink := cost.NewMemorySink(cost.PrincipalHierarchy...)
+	meter, err := cost.NewMeter(cfg.Cost, sink)
+	if err != nil {
+		return nil, fmt.Errorf("cost meter: %w", err)
+	}
+
+	log.Info("cost metering enabled",
+		"pricing_version", cfg.Cost.Pricing.Version,
+		"currency", cfg.Cost.Pricing.Currency,
+		"rates", len(cfg.Cost.Pricing.Rates),
+		"sink", "memory",
+	)
+	return meter, nil
+}
+
 func buildRouter(
 	cfg config.Config,
 	registry *provider.Registry,

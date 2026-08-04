@@ -20,6 +20,7 @@ import (
 
 	"github.com/PrasanBora/llm-inference-gateway/internal/cache/semantic"
 	"github.com/PrasanBora/llm-inference-gateway/internal/classify"
+	"github.com/PrasanBora/llm-inference-gateway/internal/cost"
 	"github.com/PrasanBora/llm-inference-gateway/internal/limiter"
 	"github.com/PrasanBora/llm-inference-gateway/internal/reliability"
 	"github.com/PrasanBora/llm-inference-gateway/internal/routing"
@@ -58,6 +59,12 @@ type Config struct {
 	// back to the capability-only walk — the routing policy is ADDITIVE, so a
 	// deployment that has not written one keeps the behavior it had.
 	Routing routing.Policies `yaml:"routing"`
+
+	// Cost is the metering, pricing, and attribution policy (15-cost-tracking).
+	// An empty block leaves the meter unbuilt and the request path unchanged —
+	// metering is an OBSERVER, so a deployment without it loses visibility and
+	// nothing else (15 §7.1).
+	Cost cost.Config `yaml:"cost"`
 
 	Telemetry Telemetry `yaml:"telemetry"`
 }

@@ -87,6 +87,39 @@ auth:
         - chat:write
       policy_ref: default
 
+# Cost metering (15-cost-tracking). Commented out because pricing MUST be
+# explicit: an empty rate table would price every request at zero, and a
+# confident zero is indistinguishable from a free request right up until
+# someone reconciles against an invoice.
+#
+# Metering OBSERVES and never enforces, so a deployment without this block
+# takes exactly the request path it would otherwise — it loses visibility and
+# nothing else. Budget ENFORCEMENT is the limiter's job, not this block's.
+#
+# Rates are append-only and dated. A price change adds a row with a later
+# effective_from and a new pricing version; it never edits a row in place,
+# because editing one silently re-prices history and makes past cost
+# irreproducible (15 §4.2).
+#
+# cost:
+#   org: acme
+#   baseline_model: anthropic/claude-sonnet-5   # the counterfactual savings are measured against
+#   pricing:
+#     version: prices-2026-01
+#     currency: USD
+#     published_at: 2026-01-01T00:00:00Z
+#     rates:
+#       - provider: anthropic
+#         model: claude-sonnet-5
+#         input_per_mtok: "3.00"
+#         output_per_mtok: "15.00"
+#         effective_from: 2026-01-01T00:00:00Z
+#       - provider: openai
+#         model: gpt-5-mini
+#         input_per_mtok: "0.25"
+#         output_per_mtok: "2.00"
+#         effective_from: 2026-01-01T00:00:00Z
+
 # Intelligent routing (08-routing-engine). Commented out because it is
 # ADDITIVE: with no `routing:` block the gateway uses the capability-only walk
 # over each model's candidate list, which is the behavior it had before this
