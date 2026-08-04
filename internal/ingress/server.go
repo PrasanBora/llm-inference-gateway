@@ -711,6 +711,11 @@ func (s *Server) writeStream(
 
 	res := pumpStream(ctx, sw, stream, c, cfg.Server.StreamTimeouts, meta.ServedBy)
 
+	// The history may have grown during the pump — failover before the first
+	// byte happens inside the reliability stream — so it is re-read before any
+	// terminal metadata is computed from it.
+	gateway.RefreshStreamAttempts(c)
+
 	// A stream's outcome is only known once the pump finishes, so its terminal
 	// telemetry is recorded here rather than before the first byte.
 	var streamErr error

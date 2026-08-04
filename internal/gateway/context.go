@@ -272,6 +272,19 @@ func (c *Ctx) RecordDegradation(stage, kind, reason string) {
 	})
 }
 
+// SetAttempts REPLACES the attempt history.
+//
+// A streaming request needs this where a unary one does not. Its history is not
+// final when the provider stage returns: the stream has only OPENED, and
+// failover before the first byte can add attempts afterwards (11 §8). So egress
+// re-reads the reliability stream's history once the pump ends, and appending
+// would duplicate everything already recorded at open time.
+func (c *Ctx) SetAttempts(attempts []canonical.Attempt) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.Attempts = append(c.Attempts[:0:0], attempts...)
+}
+
 // RecordAttempt appends an upstream attempt record.
 func (c *Ctx) RecordAttempt(a canonical.Attempt) {
 	c.mu.Lock()

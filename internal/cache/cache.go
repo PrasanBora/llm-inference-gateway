@@ -188,6 +188,21 @@ type Result struct {
 	// incurred (07 §10.1). Nil when the original entry carried no priced cost.
 	AvoidedCost *canonical.Cost
 
+	// Degradations records every fail-open event this lookup took (04 §9.1).
+	//
+	// A store outage is rung one of the ladder: fail open, silently,
+	// automatically. But 04 §9's preamble is unambiguous that "every degradation
+	// appends to ctx.degradations", and the ladder's own Rung.Silent comment
+	// says silent means UNALARMED, not unrecorded — "reading silent as do-not-
+	// record would make the cheapest rung the only invisible one." Counting it
+	// in metrics and stopping there was exactly that mistake: the cache rung
+	// could never appear on a request or on /health/ready.
+	//
+	// Returned rather than appended, because internal/gateway owns the
+	// request-context seam and a cache that reached into it would create a
+	// dependency in the direction that makes a cycle.
+	Degradations []canonical.Degradation
+
 	// Writeback is the token the post-response write path presents to Store. It
 	// is nil whenever this request must not be written (deny, readonly, or an
 	// ineligible request).
@@ -270,6 +285,10 @@ type Cache struct {
 	policy  Policy
 	metrics *Metrics
 
+	// recorder marks the ladder's cache rung when the store fails open. Nil in
+	// a test; required in the running gateway (see WithRecorder).
+	recorder DegradeRecorder
+
 	// lookupTimeout bounds the read so a slow store cannot spend the request's
 	// latency budget (07 §9.4, 04 §2.5: "if it does not return in budget, the
 	// request proceeds as a miss"). The lookup is on the critical path of EVERY
@@ -284,6 +303,36 @@ type Cache struct {
 }
 
 // Option configures a Cache.
+// DegradeRecorder is the ladder seam, declared HERE as an interface rather than
+// imported as degrade.Recorder.
+//
+// The direction matters: internal/degrade's own tests exercise the cache, so a
+// concrete import in this direction is an import cycle. Declaring the two
+// methods this package actually calls also keeps the dependency honest — the
+// cache needs to say "the store failed open" and "the store is back", and
+// nothing else about the ladder.
+//
+// *degrade.Recorder satisfies it as written.
+type DegradeRecorder interface {
+	// CacheDegraded reports that the store failed open, and returns the record
+	// to attach to the request. False means the rung was already taken and this
+	// is not a new event.
+	CacheDegraded(detail string) (canonical.Degradation, bool)
+
+	// CacheRecovered reports that the store answered again.
+	CacheRecovered()
+}
+
+// WithRecorder wires the degradation ladder, so a store outage marks process
+// health as well as producing a per-request record.
+//
+// Optional, because a unit test wants the cache's behaviour without a health
+// surface. In the running gateway it must be set: an outage nobody is paged for
+// is an outage that lasts until a human notices the hit rate.
+func WithRecorder(r DegradeRecorder) Option {
+	return func(c *Cache) { c.recorder = r }
+}
+
 type Option func(*Cache)
 
 // WithLookupTimeout bounds the read. See Cache.lookupTimeout.
@@ -445,7 +494,7 @@ func (c *Cache) Lookup(ctx context.Context, in LookupRequest) Result {
 		// but it is counted, so "silent" means "does not fail the request", not
 		// "invisible to the operator".
 		c.metrics.RecordStoreError(OpGet)
-		return miss("store_error")
+		return c.degraded(miss("store_error"), err)
 	}
 
 	var entry Entry
@@ -676,4 +725,36 @@ func logicalLabel(req *canonical.Request) string {
 		return req.Model.Logical
 	}
 	return "capability-selector"
+}
+
+// degraded stamps a fail-open lookup with its ladder record.
+//
+// The detail is the error's CLASS rather than its text: this string reaches a
+// health surface and a metric label, and an error string from a store client can
+// carry an address, a key, or an unbounded message. A rung's detail is meant to
+// be groupable.
+func (c *Cache) degraded(res Result, err error) Result {
+	if c.recorder == nil {
+		return res
+	}
+	detail := "store unreachable"
+	if errors.Is(err, context.DeadlineExceeded) {
+		detail = "store exceeded the lookup budget"
+	}
+	if d, ok := c.recorder.CacheDegraded(detail); ok {
+		res.Degradations = append(res.Degradations, d)
+	}
+	return res
+}
+
+// Recovered clears the cache rung after a successful store interaction.
+//
+// Called by the write path rather than the read path: a read that succeeds
+// proves the store answered, but the read path is the hot path and a health
+// update per request would be a shared-state write on it. The write-behind runs
+// off the response path and proves the same thing.
+func (c *Cache) Recovered() {
+	if c.recorder != nil {
+		c.recorder.CacheRecovered()
+	}
 }

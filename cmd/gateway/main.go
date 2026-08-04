@@ -60,10 +60,22 @@ func run() error {
 	health := degrade.NewHealth(degrade.NewLadder(), nil)
 
 	bootLog := obs.NewLogger("info")
+	// The reloader is constructed before the subsystems it will later push
+	// policy into, so the hook is installed through a holder rather than
+	// captured directly. Ordering it the other way would mean priming the
+	// config after building things from it, which is impossible.
+	var applyPolicy atomic.Pointer[policyApplier]
+
 	reloader, err := watch.New(watch.NewFileSource(*configPath), watch.Options{
 		Settings: watch.Settings{Interval: *reloadInterval, LKGPath: *lkgPath},
 		Health:   health,
 		Log:      bootLog,
+		OnApply: func(c *config.Config) error {
+			if fn := applyPolicy.Load(); fn != nil {
+				return (*fn)(c)
+			}
+			return nil
+		},
 	})
 	if err != nil {
 		return err
@@ -118,7 +130,7 @@ func run() error {
 		return fmt.Errorf("start telemetry: %w", err)
 	}
 
-	cch, err := buildCache(cfg)
+	cch, err := buildCache(cfg, health)
 	if err != nil {
 		return err
 	}
@@ -166,6 +178,46 @@ func run() error {
 	if err != nil {
 		return err
 	}
+
+	// Now that the subsystems exist, teach reload how to reach them.
+	//
+	// Only what has a live-swap API is applied here, and the honest list is
+	// short: the limiter's compiled policy and the router's compiled routing
+	// document. Providers, cache stores, the meter, and telemetry are
+	// constructed with connections and goroutines, and swapping those under a
+	// running fleet is a different and much larger problem than swapping a
+	// policy value — ADR-0014 scopes reload to POLICY for exactly that reason.
+	// The startup log says which is which so an operator is not left to infer
+	// it from a reload that appeared to succeed.
+	applier := policyApplier(func(c *config.Config) error {
+		var errs []error
+
+		if lim != nil {
+			if err := lim.SetPolicy(c.Limiter); err != nil {
+				errs = append(errs, fmt.Errorf("limiter policy: %w", err))
+			}
+		}
+
+		if router != nil && (len(c.Routing.LogicalModels) > 0 || len(c.Routing.Bundles) > 0) {
+			// Compiled BEFORE the swap, so a routing document that no longer
+			// compiles against the live registry leaves the previous one in
+			// force. 08 §4.3's reject-wholesale rule: the router keeps serving
+			// last-known-good rather than partially applying a broken edit.
+			compiled, err := routing.Compile(c.Routing, routing.CompileOptions{
+				Version: c.Version,
+				Caps:    registry,
+				Pools:   poolsFrom(*c),
+			})
+			if err != nil {
+				errs = append(errs, fmt.Errorf("routing policy: %w", err))
+			} else {
+				router.Store(compiled)
+			}
+		}
+
+		return errors.Join(errs...)
+	})
+	applyPolicy.Store(&applier)
 
 	// draining gates readiness during graceful shutdown. A draining instance
 	// must fail readiness so the load balancer stops sending it new work, while
@@ -382,7 +434,7 @@ func buildKeyRecords(cfg config.Config) []auth.KeyRecord {
 //
 // Returning a nil cache is a supported outcome, not an error: CacheStage treats
 // nil as a pass-through, which is what makes the tier removable per 04 §2.5.
-func buildCache(cfg config.Config) (*cache.Cache, error) {
+func buildCache(cfg config.Config, health *degrade.Health) (*cache.Cache, error) {
 	if !cfg.Cache.Enabled {
 		return nil, nil
 	}
@@ -418,6 +470,13 @@ func buildCache(cfg config.Config) (*cache.Cache, error) {
 	if cfg.Cache.WriteTimeout > 0 {
 		opts = append(opts, cache.WithWriteTimeout(cfg.Cache.WriteTimeout))
 	}
+	// The ladder's cache rung. Without this the store could be down for hours
+	// with /health/ready reporting ok and no request saying otherwise — the
+	// cheapest rung would be the only invisible one.
+	opts = append(opts, cache.WithRecorder(degrade.CacheRecorder{
+		R: degrade.NewRecorder(nil, health),
+	}))
+
 	return cache.New(store, policy, opts...), nil
 }
 
@@ -490,6 +549,25 @@ func buildLimiter(cfg config.Config) (*limiter.Limiter, error) {
 // spend queryable for the life of the process and is honest about being exactly
 // that. Wiring a durable one is a config-and-code change of a few lines against
 // the cost.Sink interface, and deliberately not something this binary guesses at.
+// policyApplier is the live-swap half of reload.
+type policyApplier func(*config.Config) error
+
+// poolsFrom renders the models: block as routing pools, so an alias with no
+// routing policy still routes rather than becoming an unknown model.
+func poolsFrom(cfg config.Config) map[string][]routing.Candidate {
+	pools := make(map[string][]routing.Candidate, len(cfg.Models))
+	for name, m := range cfg.Models {
+		cands := make([]routing.Candidate, 0, len(m.Candidates))
+		for _, c := range m.Candidates {
+			cands = append(cands, routing.Candidate{
+				Provider: c.Provider, Model: c.Model, Region: c.Region,
+			})
+		}
+		pools[name] = cands
+	}
+	return pools
+}
+
 func buildMeter(cfg config.Config, log *slog.Logger) (*cost.Meter, error) {
 	if len(cfg.Cost.Pricing.Rates) == 0 {
 		return nil, nil
@@ -519,23 +597,10 @@ func buildRouter(
 		return nil, nil, nil
 	}
 
-	// The existing models: block seeds the pools, so an alias that has no
-	// routing policy still routes rather than becoming an unknown model.
-	pools := make(map[string][]routing.Candidate, len(cfg.Models))
-	for name, m := range cfg.Models {
-		cands := make([]routing.Candidate, 0, len(m.Candidates))
-		for _, c := range m.Candidates {
-			cands = append(cands, routing.Candidate{
-				Provider: c.Provider, Model: c.Model, Region: c.Region,
-			})
-		}
-		pools[name] = cands
-	}
-
 	compiled, err := routing.Compile(cfg.Routing, routing.CompileOptions{
 		Version: cfg.Version,
 		Caps:    registry,
-		Pools:   pools,
+		Pools:   poolsFrom(cfg),
 	})
 	if err != nil {
 		return nil, nil, fmt.Errorf("routing policy: %w", err)

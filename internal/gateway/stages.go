@@ -400,6 +400,13 @@ func CacheStage(c *cache.Cache, sem *semantic.Cache, snap *config.Snapshot) Stag
 		gc.Cache = res.Outcome
 		gc.CacheWriteback = res.Writeback
 
+		// A fail-open store outage is rung one, and 04 §9 requires every
+		// degradation to reach the request record — silent means unalarmed, not
+		// unrecorded.
+		for _, d := range res.Degradations {
+			gc.RecordDegradation(StageCache, d.Kind, d.Reason)
+		}
+
 		if res.Hit() {
 			return serveFromCache(ctx, gc, res.Entry, res.Response, "exact")
 		}
@@ -495,8 +502,20 @@ func modelVersionFingerprint(cfg *config.Config, logical string) string {
 	if !ok {
 		return ""
 	}
+	// The config VERSION is deliberately NOT hashed in.
+	//
+	// It used to be, and the effect was that every applied reload — including a
+	// one-line edit to an unrelated block — changed every logical model's
+	// fingerprint and invalidated the entire exact cache. Since 04 §6 requires
+	// a monotonic version bump on every change, that made a cold cache the
+	// standing cost of any config edit at all, which is a strong disincentive to
+	// the frequent small changes this design otherwise encourages.
+	//
+	// 07 §8.2 asks for invalidation when the ANSWER could change, and the answer
+	// is a function of the candidate set, not of the epoch that happened to
+	// carry it. Two configs with identical candidates produce identical answers
+	// and should share cache entries.
 	h := sha256.New()
-	fmt.Fprintf(h, "%d\x00", cfg.Version)
 	for _, cand := range m.Candidates {
 		// Length-framed, so that provider "a" + model "b" cannot collide with
 		// provider "ab" + empty model.
@@ -598,6 +617,24 @@ func ProviderStage(reg *provider.Registry, exec *reliability.Executor) Stage {
 			// a delta is on the wire it terminates cleanly instead (10 §7).
 			c.StreamHandle = s
 			c.ReliabilityStream = s
+
+			// Record what OPENING the stream cost, and which target answered.
+			//
+			// This was missing, and the effect was that every successful stream
+			// through the executor reported no served_by, no attempts, and an
+			// empty model in its `open` event — violating 10 §2.2, which
+			// requires `open` to name the model routing actually selected, and
+			// erasing the attempt trail that 04 §9.7 makes the provider rung's
+			// ONLY surfacing mechanism. A fleet could have failed over on every
+			// single request with nothing anywhere recording it.
+			//
+			// It is not the final history: failover before the first byte adds
+			// attempts after this point, so egress re-reads it once the pump
+			// ends (see RefreshStreamAttempts).
+			c.SetAttempts(s.Attempts())
+			if served := s.Served(); served != nil {
+				c.ServedByOverride = served
+			}
 			return nil
 		}
 
@@ -729,5 +766,28 @@ func failedAttempt(cand Candidate, start time.Time, err error) canonical.Attempt
 		Outcome:    "failed",
 		ErrorClass: string(ce.Code),
 		LatencyMS:  time.Since(start).Milliseconds(),
+	}
+}
+
+// RefreshStreamAttempts re-reads a reliability stream's history after the pump.
+//
+// Called from egress, because a stream's attempt history is not final when the
+// provider stage returns — the stream has only opened, and transparent failover
+// before the first byte appends to it afterwards (11 §8). Reading it once at
+// open time would report the walk that got the stream started and silently omit
+// the one that actually delivered.
+func RefreshStreamAttempts(c *Ctx) {
+	s, ok := c.ReliabilityStream.(interface {
+		Attempts() []canonical.Attempt
+		Served() *canonical.ServedBy
+	})
+	if !ok || s == nil {
+		return
+	}
+	if attempts := s.Attempts(); len(attempts) > 0 {
+		c.SetAttempts(attempts)
+	}
+	if served := s.Served(); served != nil {
+		c.ServedByOverride = served
 	}
 }

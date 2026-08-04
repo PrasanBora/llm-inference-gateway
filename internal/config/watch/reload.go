@@ -83,6 +83,30 @@ type Options struct {
 	// update keeps its prior snapshot "logging loudly".
 	Log Logger
 
+	// OnApply is called after a new snapshot has been accepted and swapped in,
+	// with the configuration that is now live.
+	//
+	// It exists because a Snapshot swap only reaches the subsystems that READ
+	// the snapshot per request. Everything compiled once at startup — the
+	// limiter's policy, the router's routing document — keeps whatever it was
+	// constructed with, so without this hook "configuration reloaded" would be
+	// logged for a change that reached almost nothing. ADR-0008 and ADR-0014
+	// both describe a live policy swap as the POINT of reload; this is where it
+	// gets applied.
+	//
+	// It runs on the reloader's goroutine AFTER the swap, so a request arriving
+	// mid-callback observes either the old policy or the new one and never a
+	// half-applied mixture. It must not block: a slow callback delays the next
+	// reload check, and one that never returns stops reloading altogether.
+	//
+	// An error is REPORTED rather than swallowed, so a subsystem that refuses a
+	// new policy — a routing document that no longer compiles against the
+	// current registry — is loud. The snapshot stays swapped either way: the
+	// document already passed Validate, so a subsystem-level refusal is a
+	// narrower failure than discarding the whole config, and the error names
+	// which half did not take.
+	OnApply func(*config.Config) error
+
 	// Now is injectable so staleness is testable without sleeping.
 	Now func() time.Time
 }
@@ -173,6 +197,7 @@ type Reloader struct {
 	log      Logger
 	now      func() time.Time
 	rec      *degrade.Recorder
+	onApply  func(*config.Config) error
 
 	// snap is set by Prime and never replaced, only stored into. Handing the same
 	// *config.Snapshot to every reader for the process's life is what makes the
@@ -207,6 +232,7 @@ func New(src Source, opts Options) (*Reloader, error) {
 		log:      opts.Log,
 		now:      now,
 		rec:      degrade.NewRecorder(nil, opts.Health),
+		onApply:  opts.OnApply,
 		stats:    Stats{Source: src.Describe(), LKGPath: s.LKGPath},
 	}, nil
 }
@@ -457,9 +483,43 @@ func (r *Reloader) Reload(ctx context.Context) Outcome {
 	r.mu.Unlock()
 
 	r.persist(cfg)
+
+	// Push the new policy into the subsystems that compiled it at startup. The
+	// snapshot swap above only reaches per-request readers; without this a
+	// limiter or routing edit would be logged as applied and change nothing.
+	applyErr := r.apply(&cfg)
+
+	if applyErr != nil {
+		// The config IS live — the swap already happened and per-request readers
+		// see it. What failed is one subsystem's adoption of it, and saying so
+		// precisely beats a generic "reloaded" that hides a half-applied state.
+		r.errorf("configuration reloaded but a subsystem refused the new policy",
+			"source", r.src.Describe(), "from_version", active,
+			"to_version", cfg.Version, "error", applyErr.Error())
+		return OutcomeApplied
+	}
+
 	r.infof("configuration reloaded",
 		"source", r.src.Describe(), "from_version", active, "to_version", cfg.Version)
 	return OutcomeApplied
+}
+
+// apply runs the OnApply hook, converting a panic into an error.
+//
+// A subsystem's policy compiler is ordinary code that can have ordinary bugs,
+// and this runs on the reloader's own goroutine — an unrecovered panic here
+// would kill the process on a config edit, which is a far worse outcome than
+// the bad edit itself. The gateway keeps serving on its previous policy.
+func (r *Reloader) apply(cfg *config.Config) (err error) {
+	if r.onApply == nil {
+		return nil
+	}
+	defer func() {
+		if rec := recover(); rec != nil {
+			err = fmt.Errorf("panic applying configuration: %v", rec)
+		}
+	}()
+	return r.onApply(cfg)
 }
 
 // Stats snapshots the reloader's observable state.
